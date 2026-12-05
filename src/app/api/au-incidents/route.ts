@@ -1,6 +1,6 @@
 // HERMES milestone 1 — GET /api/au-incidents
 //
-// Server-side aggregation of the four Tier 1 Australian authoritative
+// Server-side aggregation of the seven Tier 1 Australian authoritative
 // warning feeds, normalised to the SED unified Entity model. All feeds are
 // public and keyless. Feeds are fetched in parallel with a 15 s timeout
 // each; one dead feed never fails the whole response — its status is
@@ -10,6 +10,8 @@
 // good payload is served with per-feed status 'stale' and servedFromCache.
 // The viewer additionally flags a feed stale in the UI when its fetchedAt
 // is more than 30 minutes old (state feeds publish on 10–30 min cycles).
+// TasALERT is the exception: a 16.6 MB file with no gzip, so it is polled
+// at 10 min with conditional GET (Last-Modified) — see fetchTas.
 //
 // AWS severity mapping per feed is documented in lib/au-incidents.ts.
 // The VicEmergency mapping was calibrated against the live payload at
@@ -25,6 +27,10 @@ import {
   normaliseQfd,
   normaliseQldBom,
   normaliseFireDanger,
+  normaliseWaWarnings,
+  normaliseWaIncidents,
+  normaliseTas,
+  normaliseSes,
   type AuEntity,
   type AuIncidentsResponse,
   type CfsEntry,
@@ -41,6 +47,10 @@ const UA = 'Mozilla/5.0 (HERMES AU incident layer; +https://github.com/Darth-Ran
 const RFS_URL = 'https://www.rfs.nsw.gov.au/feeds/majorIncidents.json';
 const VIC_URL = 'https://emergency.vic.gov.au/public/osom-geojson.json';
 const CFS_URL = 'https://data.eso.sa.gov.au/feeds/prod/cap-au.xml';
+const WA_WARNINGS_URL = 'https://api.emergency.wa.gov.au/v1/warnings';
+const WA_INCIDENTS_URL = 'https://api.emergency.wa.gov.au/v1/incidents';
+const TAS_URL = 'https://alert.tas.gov.au/data/data.geojson';
+const SES_URL = 'https://hazardwatch.gov.au/app-api/alerts';
 
 // QIT Plus council disaster dashboards. Toowoomba (TR) carries the extra
 // BOM / fireDetailed / fireDangerRating endpoints; the other councils are
@@ -90,6 +100,23 @@ function capField(content: string, tag: 'event' | 'urgency' | 'severity' | 'cert
   return m ? m[1].trim() : undefined;
 }
 
+// Read a CAP <parameter> value by its valueName
+// (<parameter><valueName>Status</valueName><value>Going</value></parameter>).
+function capParameter(content: string, name: string): string | undefined {
+  const m = content.match(new RegExp(`<parameter>\\s*<valueName>${name}</valueName>\\s*<value>([^<]*)</value>\\s*</parameter>`));
+  return m ? m[1].trim() : undefined;
+}
+
+// Read the CAP <area><circle> point ("lat,lng radius") — radius is 0.0
+// on every live entry, so it is a point, never a circle.
+function capCircle(content: string): { lat: number; lng: number } | null {
+  const m = content.match(/<circle>\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s+[\d.]+\s*<\/circle>/);
+  if (!m) return null;
+  const lat = Number(m[1]);
+  const lng = Number(m[2]);
+  return Number.isFinite(lat) && Number.isFinite(lng) ? { lat, lng } : null;
+}
+
 async function fetchRfs(): Promise<{ entities: AuEntity[]; status: FeedStatus }> {
   const fetchedAt = new Date().toISOString();
   try {
@@ -118,6 +145,7 @@ async function fetchCfs(): Promise<{ entities: AuEntity[]; status: FeedStatus }>
     const entries: CfsEntry[] = (feed.items ?? []).map((item) => {
       const it = item as Record<string, unknown>;
       const content = typeof it.content === 'string' ? it.content : '';
+      const circle = capCircle(content);
       return {
         title: typeof it.title === 'string' ? it.title : undefined,
         id: typeof it.id === 'string' ? it.id : typeof it.guid === 'string' ? it.guid : undefined,
@@ -127,6 +155,12 @@ async function fetchCfs(): Promise<{ entities: AuEntity[]; status: FeedStatus }>
         urgency: capField(content, 'urgency'),
         certainty: capField(content, 'certainty'),
         event: capField(content, 'event'),
+        lat: circle?.lat,
+        lng: circle?.lng,
+        status: capParameter(content, 'Status'),
+        warningLevel: capParameter(content, 'WarningLevel'),
+        location: capParameter(content, 'Location'),
+        incidentName: capParameter(content, 'IncidentName'),
       };
     });
     const entities = normaliseCfs(entries);
@@ -181,15 +215,99 @@ async function fetchQld(): Promise<{
   }
 }
 
+async function fetchWa(): Promise<{ entities: AuEntity[]; status: FeedStatus }> {
+  const fetchedAt = new Date().toISOString();
+  try {
+    // Warnings and incidents are separate endpoints; one may fail while
+    // the other works — partial success still counts as ok, with the
+    // failure recorded, as the QLD fetcher does for its councils.
+    const [warnings, incidents] = await Promise.allSettled([
+      fetchJson(WA_WARNINGS_URL).then(normaliseWaWarnings),
+      fetchJson(WA_INCIDENTS_URL).then(normaliseWaIncidents),
+    ]);
+    const entities: AuEntity[] = [];
+    const errors: string[] = [];
+    if (warnings.status === 'fulfilled') entities.push(...warnings.value);
+    else errors.push(`warnings: ${warnings.reason}`);
+    if (incidents.status === 'fulfilled') entities.push(...incidents.value);
+    else errors.push(`incidents: ${incidents.reason}`);
+    if (entities.length === 0) {
+      return { entities: [], status: { status: 'failed', fetchedAt: null, count: 0, error: errors.join('; ') } };
+    }
+    return {
+      entities,
+      status: { status: 'ok', fetchedAt, count: entities.length, ...(errors.length ? { error: errors.join('; ') } : {}) },
+    };
+  } catch (e) {
+    return { entities: [], status: { status: 'failed', fetchedAt: null, count: 0, error: String(e) } };
+  }
+}
+
+// TasALERT is a 16.6 MB GeoJSON file with no gzip: poll at 10 min, not 5,
+// and use conditional GET (Last-Modified) so unchanged polls return 304
+// and cost nothing. A failed refresh keeps the last good payload as
+// stale rather than dropping Tasmania from the map entirely.
+const TAS_TTL_MS = 10 * 60 * 1000;
+let tasCache: {
+  entities: AuEntity[];
+  fetchedAt: string;
+  lastModified: string | null;
+  expiresAt: number;
+} | null = null;
+
+async function fetchTas(): Promise<{ entities: AuEntity[]; status: FeedStatus }> {
+  const now = Date.now();
+  if (tasCache && now < tasCache.expiresAt) {
+    return { entities: tasCache.entities, status: { status: 'ok', fetchedAt: tasCache.fetchedAt, count: tasCache.entities.length } };
+  }
+  const fetchedAt = new Date().toISOString();
+  try {
+    const headers: Record<string, string> = { 'User-Agent': UA, Accept: 'application/json' };
+    if (tasCache?.lastModified) headers['If-Modified-Since'] = tasCache.lastModified;
+    const res = await fetch(TAS_URL, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS), cache: 'no-store', headers });
+    if (res.status === 304 && tasCache) {
+      // Unchanged: same entities, fresh fetch time.
+      tasCache = { ...tasCache, fetchedAt, expiresAt: now + TAS_TTL_MS };
+      return { entities: tasCache.entities, status: { status: 'ok', fetchedAt, count: tasCache.entities.length } };
+    }
+    if (!res.ok) throw new Error(`${TAS_URL} → HTTP ${res.status}`);
+    const entities = normaliseTas(await res.json());
+    tasCache = {
+      entities,
+      fetchedAt,
+      lastModified: res.headers.get('last-modified'),
+      expiresAt: now + TAS_TTL_MS,
+    };
+    return { entities, status: { status: 'ok', fetchedAt, count: entities.length } };
+  } catch (e) {
+    if (tasCache) {
+      return { entities: tasCache.entities, status: { status: 'stale', fetchedAt: tasCache.fetchedAt, count: tasCache.entities.length, error: String(e) } };
+    }
+    return { entities: [], status: { status: 'failed', fetchedAt: null, count: 0, error: String(e) } };
+  }
+}
+
+async function fetchSes(): Promise<{ entities: AuEntity[]; status: FeedStatus }> {
+  const fetchedAt = new Date().toISOString();
+  try {
+    const entities = normaliseSes(await fetchJson(SES_URL));
+    return { entities, status: { status: 'ok', fetchedAt, count: entities.length } };
+  } catch (e) {
+    return { entities: [], status: { status: 'failed', fetchedAt: null, count: 0, error: String(e) } };
+  }
+}
+
 export async function GET() {
   const now = Date.now();
   if (cached && now < cached.expiresAt) {
     return NextResponse.json(cached.body, { headers: { 'Cache-Control': 'public, max-age=60' } });
   }
 
-  const [rfs, vic, cfs, qld] = await Promise.all([fetchRfs(), fetchVic(), fetchCfs(), fetchQld()]);
+  const [rfs, vic, cfs, qld, wa, tas, ses] = await Promise.all([
+    fetchRfs(), fetchVic(), fetchCfs(), fetchQld(), fetchWa(), fetchTas(), fetchSes(),
+  ]);
 
-  const allFailed = [rfs, vic, cfs, qld].every((r) => r.status.status === 'failed');
+  const allFailed = [rfs, vic, cfs, qld, wa, tas, ses].every((r) => r.status.status === 'failed');
   if (allFailed && cached) {
     // Every feed down: serve the last good payload, flagged stale.
     const staleBody: AuIncidentsResponse = {
@@ -207,8 +325,8 @@ export async function GET() {
 
   const body: AuIncidentsResponse = {
     generatedAt: new Date().toISOString(),
-    entities: [...rfs.entities, ...vic.entities, ...cfs.entities, ...qld.entities],
-    feeds: { nsw_rfs: rfs.status, vic: vic.status, sa_cfs: cfs.status, qld: qld.status },
+    entities: [...rfs.entities, ...vic.entities, ...cfs.entities, ...qld.entities, ...wa.entities, ...tas.entities, ...ses.entities],
+    feeds: { nsw_rfs: rfs.status, vic: vic.status, sa_cfs: cfs.status, qld: qld.status, wa: wa.status, tas: tas.status, ses: ses.status },
     fireDanger: qld.fireDanger,
   };
   cached = { body, expiresAt: now + TTL_MS };

@@ -9,11 +9,17 @@
 //   QLD (QIT Plus dashboards, Toowoomba + 8 councils)
 //                https://disaster.tr.qld.gov.au/dashboard/imsBulletin?t=1 (+ bom,
 //                fireDetailed, fireDangerRating)
+//   WA DFES      https://api.emergency.wa.gov.au/v1/warnings
+//                https://api.emergency.wa.gov.au/v1/incidents
+//   TasALERT     https://alert.tas.gov.au/data/data.geojson
+//   NSW SES      https://hazardwatch.gov.au/app-api/alerts
 //
 // Entity shape follows the SED unified Entity model:
 //   id, type, lat, lng, altitude?, source, metadata, lastUpdated
-// with lat/lng nullable: the SA CFS CAP feed carries no coordinates
-// (place-name matched), so SA entities are panel-listed, not plotted.
+// with lat/lng nullable: a feed that carries no coordinates for an
+// entry leaves it panel-listed, not plotted. (The SA CFS CAP feed was
+// thought to carry no coordinates; it does — a <circle> point on every
+// entry — so SA is plotted since the 5 Dec 2026 expansion.)
 
 export type AwsLevel = 'advice' | 'watch_and_act' | 'emergency_warning' | 'other';
 
@@ -34,7 +40,7 @@ export const AWS_COLOR: Record<AwsLevel, string> = {
 
 export interface AuEntity {
   id: string;
-  type: 'nsw-rfs' | 'vic-emergency' | 'sa-cfs' | 'qld-bulletin' | 'qfd-warning' | 'bom-warning';
+  type: 'nsw-rfs' | 'vic-emergency' | 'sa-cfs' | 'qld-bulletin' | 'qfd-warning' | 'bom-warning' | 'wa-dfes' | 'tas-alert' | 'nsw-ses';
   lat: number | null;
   lng: number | null;
   altitude?: number;
@@ -55,7 +61,7 @@ export interface FeedStatus {
 export interface AuIncidentsResponse {
   generatedAt: string;
   entities: AuEntity[];
-  feeds: Record<'nsw_rfs' | 'vic' | 'sa_cfs' | 'qld', FeedStatus>;
+  feeds: Record<'nsw_rfs' | 'vic' | 'sa_cfs' | 'qld' | 'wa' | 'tas' | 'ses', FeedStatus>;
   /** QLD fire danger ratings (district/day/rating), not incidents. */
   fireDanger: { district: string; day: string; rating: string }[];
 }
@@ -81,6 +87,13 @@ function firstPoint(geometry: unknown): { lat: number; lng: number } | null {
   if (Array.isArray(g.geometries)) {
     for (const sub of g.geometries) {
       const p = firstPoint(sub);
+      if (p) return p;
+    }
+  }
+  // FeatureCollection (e.g. WA DFES geo-source): scan each feature's geometry.
+  if (Array.isArray((g as { features?: unknown[] }).features)) {
+    for (const feat of (g as { features: { geometry?: unknown }[] }).features) {
+      const p = firstPoint(feat.geometry);
       if (p) return p;
     }
   }
@@ -114,6 +127,21 @@ function iso(value: unknown): string | null {
 // majorIncidents.json is GeoJSON. properties: title, category, guid,
 // pubDate, link. category carries the AWS level ("Emergency Warning" /
 // "Watch and Act" / "Advice" / ...).
+//
+// The `description` HTML holds structured "LABEL: value" lines separated
+// by <br /> — ALERT LEVEL, LOCATION, COUNCIL AREA, STATUS, TYPE, FIRE,
+// SIZE, RESPONSIBLE AGENCY, UPDATED. Parsed into metadata below; anything
+// missing stays absent, never guessed.
+function parseRfsDescription(desc: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const part of desc.split(/<br\s*\/?>/gi)) {
+    const text = part.replace(/<[^>]*>/g, '').trim();
+    const m = text.match(/^([A-Z][A-Z ]+):\s*(.+)$/);
+    if (m) out[m[1].trim().toLowerCase().replace(/ /g, '_')] = m[2].trim();
+  }
+  return out;
+}
+
 export function normaliseRfs(doc: unknown): AuEntity[] {
   const features = (doc as { features?: unknown[] } | null)?.features ?? [];
   const out: AuEntity[] = [];
@@ -123,6 +151,7 @@ export function normaliseRfs(doc: unknown): AuEntity[] {
     const pt = firstPoint(feat.geometry);
     const title = String(p.title ?? 'NSW RFS incident');
     const category = typeof p.category === 'string' ? p.category : null;
+    const detail = parseRfsDescription(typeof p.description === 'string' ? p.description : '');
     out.push({
       id: `rfs:${String(p.guid ?? title)}`,
       type: 'nsw-rfs',
@@ -133,6 +162,11 @@ export function normaliseRfs(doc: unknown): AuEntity[] {
         title,
         category,
         awsLevel: levelFromText(category ?? title),
+        status: detail.status ?? null,
+        fireType: detail.type ?? null,
+        sizeHa: detail.size ?? null,
+        responsibleAgency: detail.responsible_agency ?? null,
+        councilArea: detail.council_area ?? null,
         url: typeof p.link === 'string' ? p.link : 'https://www.rfs.nsw.gov.au/fire-information/major-fire-updates',
       },
       lastUpdated: iso(p.pubDate),
@@ -212,7 +246,11 @@ export function normaliseVic(doc: unknown): AuEntity[] {
 // cap:urgency, cap:certainty, cap:event). CAP severity is NOT an AWS level
 // and is never mapped to one — the AWS level comes from the title text
 // ("Emergency Warning - ...", "Watch and Act - ...", "Advice - ...").
-// The feed carries NO coordinates, so entities are panel-listed only.
+// CORRECTION (5 Dec 2026): the feed DOES carry coordinates — every entry
+// has <area><circle>lat,lng 0.0</circle></area> — so SA entities are
+// plotted, not panel-listed. Radius is 0.0 everywhere: treat as a point,
+// never draw a circle. The <parameter> Status (Going/Controlled/Safe) is
+// kept in metadata; WarningLevel ("Incident") is not an AWS level.
 export interface CfsEntry {
   title?: string;
   id?: string;
@@ -222,16 +260,26 @@ export interface CfsEntry {
   urgency?: string;
   certainty?: string;
   event?: string;
+  /** Point from the CAP <area><circle> element, when present. */
+  lat?: number;
+  lng?: number;
+  /** CAP <parameter> values. */
+  status?: string;
+  warningLevel?: string;
+  location?: string;
+  incidentName?: string;
 }
 
 export function normaliseCfs(entries: CfsEntry[]): AuEntity[] {
   return entries.map((e) => {
     const title = e.title ?? 'SA CFS warning';
+    const lat = typeof e.lat === 'number' && Number.isFinite(e.lat) ? e.lat : null;
+    const lng = typeof e.lng === 'number' && Number.isFinite(e.lng) ? e.lng : null;
     return {
       id: `cfs:${String(e.id ?? title)}`,
       type: 'sa-cfs',
-      lat: null,
-      lng: null,
+      lat,
+      lng,
       source: 'SA CFS',
       metadata: {
         title: `SA CFS: ${title}`,
@@ -240,6 +288,10 @@ export function normaliseCfs(entries: CfsEntry[]): AuEntity[] {
         capUrgency: e.urgency ?? null,
         capCertainty: e.certainty ?? null,
         capEvent: e.event ?? null,
+        status: e.status ?? null,
+        warningLevel: e.warningLevel ?? null,
+        location: e.location ?? null,
+        incidentName: e.incidentName ?? null,
         url: 'https://www.cfs.sa.gov.au/warnings-restrictions/warnings/',
       },
       lastUpdated: iso(e.updated),
@@ -343,4 +395,189 @@ export function normaliseFireDanger(doc: unknown): { district: string; day: stri
       };
     })
     .filter((r) => r.district && r.rating);
+}
+
+// ── WA DFES (Emergency WA) ───────────────────────────────────────────────
+// Two JSON endpoints, no key, no auth:
+//   /v1/warnings — warning records (bushfire/storm/smoke), each with a
+//   geo-source FeatureCollection (Point + warning-area Polygon).
+//   /v1/incidents — incident records (bushfire/other/structure/earthquake/
+//   hazmat), each with a location {latitude, longitude, value} and a
+//   geo-source Point. /v1/events is historical (2 MB) and is NOT polled.
+// AWS LEVEL: warnings carry it in `warning-type` / `name` in plain words
+// ("Bushfire Advice" / "Bushfire Watch and Act" / "Bushfire Emergency
+// Warning") — levelFromText reads it. `action-statement--type` is a trend
+// (Emergency / Escalating / De-escalating), NOT a level; `cap-severity`
+// ("Minor - minimal threat" / "Extreme - extraordinary threat") is DFES
+// severity wording, metadata only. Incidents carry no AWS level → 'other'.
+export function normaliseWaWarnings(doc: unknown): AuEntity[] {
+  // The endpoint returns an envelope {"warnings": [...]}, not a bare array.
+  const items = Array.isArray(doc) ? doc : ((doc as { warnings?: unknown[] } | null)?.warnings ?? []);
+  const out: AuEntity[] = [];
+  for (const raw of items) {
+    const w = raw as Record<string, unknown>;
+    const pt = firstPoint(w['geo-source']);
+    const title = String(w.title ?? w.name ?? 'DFES WA warning');
+    const warningType = typeof w['warning-type'] === 'string' ? (w['warning-type'] as string) : null;
+    const name = typeof w.name === 'string' ? (w.name as string) : null;
+    out.push({
+      id: `wa:${String(w.id ?? title)}`,
+      type: 'wa-dfes',
+      lat: pt?.lat ?? null,
+      lng: pt?.lng ?? null,
+      source: 'DFES WA',
+      metadata: {
+        title,
+        kind: 'warning',
+        warningType,
+        name,
+        entitySubType: typeof w.entitySubType === 'string' ? w.entitySubType : null,
+        actionStatement: typeof w['action-statement'] === 'string' ? (w['action-statement'] as string) : null,
+        capSeverity: typeof w['cap-severity'] === 'string' ? (w['cap-severity'] as string) : null,
+        capCategory: typeof w['cap-category'] === 'string' ? (w['cap-category'] as string) : null,
+        awsLevel: levelFromText(`${warningType ?? ''} ${name ?? ''} ${title}`),
+        url: 'https://www.emergency.wa.gov.au/',
+      },
+      lastUpdated: iso(w.updatedAt ?? w['issued-date-time'] ?? w['published-date-time']),
+    });
+  }
+  return out;
+}
+
+export function normaliseWaIncidents(doc: unknown): AuEntity[] {
+  // The endpoint returns an envelope {"incidents": [...]}, not a bare array.
+  const items = Array.isArray(doc) ? doc : ((doc as { incidents?: unknown[] } | null)?.incidents ?? []);
+  const out: AuEntity[] = [];
+  for (const raw of items) {
+    const inc = raw as Record<string, unknown>;
+    const loc = inc.location as { latitude?: unknown; longitude?: unknown; value?: unknown } | undefined;
+    const locLat = typeof loc?.latitude === 'number' ? loc.latitude : null;
+    const locLng = typeof loc?.longitude === 'number' ? loc.longitude : null;
+    const pt = locLat !== null && locLng !== null ? { lat: locLat, lng: locLng } : firstPoint(inc['geo-source']);
+    const name = typeof inc.name === 'string' ? inc.name : 'Incident';
+    const place = typeof loc?.value === 'string' ? loc.value : null;
+    const title = place ? `${name} — ${place}` : name;
+    out.push({
+      id: `wa:${String(inc.id ?? title)}`,
+      type: 'wa-dfes',
+      lat: pt?.lat ?? null,
+      lng: pt?.lng ?? null,
+      source: 'DFES WA',
+      metadata: {
+        title,
+        kind: 'incident',
+        incidentType: typeof inc['incident-type'] === 'string' ? inc['incident-type'] : null,
+        incidentStatus: typeof inc['incident-status'] === 'string' ? inc['incident-status'] : null,
+        entitySubType: typeof inc.entitySubType === 'string' ? inc.entitySubType : null,
+        cadId: typeof inc['cad-id'] === 'string' ? inc['cad-id'] : null,
+        awsLevel: 'other' as AwsLevel,
+        url: 'https://www.emergency.wa.gov.au/',
+      },
+      lastUpdated: iso(inc['updated-date-time'] ?? inc['issued-date-time']),
+    });
+  }
+  return out;
+}
+
+// ── TasALERT ─────────────────────────────────────────────────────────────
+// One public GeoJSON file (alert.tas.gov.au/data/data.geojson), ~17 MB.
+// Features carry their fields at the top level (or under `properties` —
+// both shapes are read) and a GeometryCollection (Point + Polygon).
+// AWS LEVEL: `alertLevel` is already the lowercase AWS word
+// (advice / watch_and_act / emergency_warning; null → 'other') — mapped
+// directly, with levelFromText(title) as fallback. `feedType` is
+// warning | incident; `type.eventCode` (bushFire / smoke / other) is the
+// hazard type. ?view=both is display-only; the file holds both.
+const TAS_LEVEL: Record<string, AwsLevel> = {
+  advice: 'advice',
+  watch_and_act: 'watch_and_act',
+  emergency_warning: 'emergency_warning',
+};
+
+export function normaliseTas(doc: unknown): AuEntity[] {
+  const features = (doc as { features?: unknown[] } | null)?.features ?? [];
+  const out: AuEntity[] = [];
+  for (const f of features) {
+    const feat = f as { properties?: Record<string, unknown>; geometry?: unknown; id?: unknown };
+    const p = feat.properties ?? (feat as unknown as Record<string, unknown>);
+    const pt = firstPoint(feat.geometry);
+    const title = String(p.title ?? 'TasALERT warning');
+    const alertLevel = typeof p.alertLevel === 'string' ? p.alertLevel : null;
+    let level: AwsLevel = alertLevel !== null ? (TAS_LEVEL[alertLevel] ?? 'other') : 'other';
+    if (level === 'other') level = levelFromText(title);
+    const typeObj = (p.type ?? {}) as Record<string, unknown>;
+    out.push({
+      id: `tas:${String(feat.id ?? p.id ?? title)}`,
+      type: 'tas-alert',
+      lat: pt?.lat ?? null,
+      lng: pt?.lng ?? null,
+      source: 'TasALERT',
+      metadata: {
+        title,
+        alertLevel,
+        feedType: typeof p.feedType === 'string' ? p.feedType : null,
+        hazardType: typeof typeObj.name === 'string' ? typeObj.name : null,
+        eventCode: typeof typeObj.eventCode === 'string' ? typeObj.eventCode : null,
+        area: typeof p.area === 'string' ? p.area : null,
+        awsLevel: level,
+        url: 'https://alert.tas.gov.au/',
+      },
+      lastUpdated: iso(p.changed ?? p.publishedAt ?? p.created),
+    });
+  }
+  return out;
+}
+
+// ── NSW SES (HazardWatch) ────────────────────────────────────────────────
+// GET hazardwatch.gov.au/app-api/alerts — JSON, no key. Response:
+//   {"alerts": [...CAP alerts...], "geojson": {"type": "FeatureCollection",
+//   "features": [...]}} — the GeoJSON feature links to its alert by
+//   properties.alertIdentifier and carries a warning-area Polygon + Point.
+// AWS LEVEL: info.parameter["AustralianWarningSystem:WarningLevel"] is
+// literally Advice / Watch and Act / Emergency Warning; fallback is
+// levelFromText(headline). CAP severity ("Minor"/"Moderate") is flood
+// severity, metadata only.
+export function normaliseSes(doc: unknown): AuEntity[] {
+  const d = (doc as { alerts?: unknown[]; geojson?: { features?: unknown[] } } | null) ?? {};
+  const alerts = d.alerts ?? [];
+  const byId = new Map<string, unknown>();
+  for (const feat of d.geojson?.features ?? []) {
+    const f = feat as { properties?: Record<string, unknown>; geometry?: unknown };
+    const aid = typeof f.properties?.alertIdentifier === 'string' ? f.properties.alertIdentifier : null;
+    if (aid) byId.set(aid, f.geometry);
+  }
+  const out: AuEntity[] = [];
+  for (const raw of alerts) {
+    const a = raw as Record<string, unknown>;
+    const info = (a.info ?? {}) as Record<string, unknown>;
+    const params = (info.parameter ?? {}) as Record<string, unknown>;
+    const headline = String(info.headline ?? 'NSW SES warning').replace(/\s+/g, ' ').trim();
+    const levelParam = typeof params['AustralianWarningSystem:WarningLevel'] === 'string'
+      ? (params['AustralianWarningSystem:WarningLevel'] as string) : null;
+    let level = levelFromText(levelParam);
+    if (level === 'other') level = levelFromText(headline);
+    const identifier = typeof a.identifier === 'string' ? a.identifier : headline;
+    const geom = byId.get(identifier);
+    const pt = geom !== undefined ? firstPoint(geom) : null;
+    out.push({
+      id: `ses:${identifier}`,
+      type: 'nsw-ses',
+      lat: pt?.lat ?? null,
+      lng: pt?.lng ?? null,
+      source: 'NSW SES',
+      metadata: {
+        title: headline,
+        event: typeof info.event === 'string' ? info.event : null,
+        capSeverity: typeof info.severity === 'string' ? info.severity : null,
+        callToAction: typeof params['AustralianWarningSystem:CallToAction'] === 'string'
+          ? (params['AustralianWarningSystem:CallToAction'] as string) : null,
+        affectedLocation: typeof params.AffectedLocation === 'string' ? (params.AffectedLocation as string) : null,
+        nextUpdate: typeof params.NextUpdateDate === 'string' ? (params.NextUpdateDate as string) : null,
+        awsLevel: level,
+        url: `https://hazardwatch.gov.au/a/${identifier}`,
+      },
+      lastUpdated: iso(a.sent),
+    });
+  }
+  return out;
 }

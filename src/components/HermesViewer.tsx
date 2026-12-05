@@ -61,6 +61,24 @@ function titleOf(entity: AuEntity): string {
   return typeof entity.metadata.title === 'string' ? entity.metadata.title : entity.id;
 }
 
+/** One-line incident detail from parsed metadata, when the feed carries
+ *  it — RFS status / fire type / size, SA CFS status, WA incident status.
+ *  Shown in the click detail panel only; the hover tooltip stays compact. */
+function detailLine(entity: AuEntity): string | null {
+  const m = entity.metadata;
+  const parts: string[] = [];
+  const str = (v: unknown): string | null => (typeof v === 'string' && v ? v : null);
+  const status = str(m.status) ?? str(m.incidentStatus);
+  if (status) parts.push(status);
+  const fireType = str(m.fireType);
+  if (fireType) parts.push(fireType);
+  const size = str(m.sizeHa);
+  if (size) parts.push(size);
+  const agency = str(m.responsibleAgency);
+  if (agency) parts.push(agency);
+  return parts.length > 0 ? parts.join(' · ') : null;
+}
+
 /** Approximate Web-Mercator zoom from camera height (for the page's view state). */
 function heightToZoom(heightM: number, latDeg: number, canvasHeightPx: number): number {
   const fovRad = (60 * Math.PI) / 180; // Cesium default frustum fov
@@ -138,6 +156,10 @@ export default function HermesViewer({
   const [selected, setSelected] = useState<AuEntity | null>(null);
   const [hovered, setHovered] = useState<{ entity: AuEntity; x: number; y: number } | null>(null);
   const hoveredIdRef = useRef<string | null>(null);
+  // The AU panel is hidden by default — a compact toggle only. It opens
+  // when the toggle is clicked, or when a marker is clicked (the detail
+  // panel lives inside it).
+  const [panelOpen, setPanelOpen] = useState(false);
 
   useEffect(() => { onReadyRef.current = onReady; }, [onReady]);
   useEffect(() => { onMouseCoordsRef.current = onMouseCoords; }, [onMouseCoords]);
@@ -244,14 +266,16 @@ export default function HermesViewer({
         viewer.dataSources.add(ds);
         dataSourceRef.current = ds;
 
-        // Click an incident: select it (built-in info box shows the
-        // description) and hand the entity up to the page.
+        // Click an incident: select it, open the AU panel (the detail
+        // panel lives inside it), and hand the entity up to the page.
+        // Clicking empty space clears the selection only.
         viewer.screenSpaceEventHandler.setInputAction((click: { position: any }) => {
           const picked = viewer.scene.pick(click.position);
           const cesiumId = picked?.id?.id as string | undefined;
           if (cesiumId && entityByCesiumId.current.has(cesiumId)) {
             const entity = entityByCesiumId.current.get(cesiumId)!;
             setSelected(entity);
+            setPanelOpen(true);
             onEntityClickRef.current?.(entity);
           } else {
             setSelected(null);
@@ -471,11 +495,39 @@ export default function HermesViewer({
       </div>
 
       {/* AU Tier 1 layer panel: freshness per feed + unplotted warnings */}
-      <div className="absolute left-3 top-3 z-10 w-[min(88vw,320px)] rounded-lg border border-[var(--border-primary)] bg-[rgba(12,14,26,0.88)] px-3 py-2 backdrop-blur">
-        <div className="flex items-center justify-between">
-          <span className="font-mono text-[10px] font-bold tracking-[0.2em] text-[var(--gold-primary)]">AU INCIDENTS — TIER 1</span>
-          <span className="font-mono text-[10px] text-[var(--text-secondary)]">
+      {/* AU panel: hidden by default — a compact toggle only. The full
+          panel opens on toggle click or marker click. top-16, not top-3:
+          the page status bar (z-200) covers the top of the viewport, and
+          at top-3 the panel overlapped the OSIRIS header. left-16, not
+          left-3: the 48 px left icon rail (z-50) covers the left edge of
+          anything at left-3 and truncates the feed names. */}
+      {!panelOpen ? (
+        <button
+          type="button"
+          onClick={() => setPanelOpen(true)}
+          className="absolute left-16 top-16 z-10 flex items-center gap-2 rounded-md border border-[var(--border-primary)] bg-[rgba(12,14,26,0.85)] px-2.5 py-1.5 font-mono text-[10px] tracking-[0.18em] text-[var(--gold-primary)] backdrop-blur hover:text-[var(--gold-light)]"
+        >
+          AU INCIDENTS
+          <span className="text-[var(--text-secondary)]">
             {auData ? `${plotted.length} on globe` : auError ? 'FEED ERROR' : 'LOADING…'}
+          </span>
+        </button>
+      ) : (
+      <div className="absolute left-16 top-16 z-10 w-[min(88vw,320px)] rounded-lg border border-[var(--border-primary)] bg-[rgba(12,14,26,0.88)] px-3 py-2 backdrop-blur">
+        <div className="flex items-center justify-between gap-2">
+          <span className="font-mono text-[10px] font-bold tracking-[0.2em] text-[var(--gold-primary)]">AU INCIDENTS — TIER 1</span>
+          <span className="flex items-center gap-2">
+            <span className="font-mono text-[10px] text-[var(--text-secondary)]">
+              {auData ? `${plotted.length} on globe` : auError ? 'FEED ERROR' : 'LOADING…'}
+            </span>
+            <button
+              type="button"
+              onClick={() => setPanelOpen(false)}
+              aria-label="Close AU incidents panel"
+              className="rounded px-1 font-mono text-[12px] leading-none text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            >
+              ×
+            </button>
           </span>
         </div>
         {feeds && (
@@ -484,6 +536,9 @@ export default function HermesViewer({
             <FeedRow name="VicEmergency" status={feeds.vic.status} fetchedAt={feeds.vic.fetchedAt} count={feeds.vic.count} />
             <FeedRow name="SA CFS" status={feeds.sa_cfs.status} fetchedAt={feeds.sa_cfs.fetchedAt} count={feeds.sa_cfs.count} />
             <FeedRow name="QLD dashboards" status={feeds.qld.status} fetchedAt={feeds.qld.fetchedAt} count={feeds.qld.count} />
+            <FeedRow name="WA DFES" status={feeds.wa.status} fetchedAt={feeds.wa.fetchedAt} count={feeds.wa.count} />
+            <FeedRow name="TasALERT" status={feeds.tas.status} fetchedAt={feeds.tas.fetchedAt} count={feeds.tas.count} />
+            <FeedRow name="NSW SES" status={feeds.ses.status} fetchedAt={feeds.ses.fetchedAt} count={feeds.ses.count} />
           </div>
         )}
         {auError && !auData && (
@@ -517,6 +572,9 @@ export default function HermesViewer({
             <div className="mt-0.5 text-[var(--text-secondary)]">
               {AWS_LABEL[levelOf(selected)]} · {selected.source} · {selected.lastUpdated ? new Date(selected.lastUpdated).toLocaleString('en-AU') : 'updated unknown'}
             </div>
+            {detailLine(selected) && (
+              <div className="mt-0.5 text-[var(--text-secondary)]">{detailLine(selected)}</div>
+            )}
             {typeof selected.metadata.url === 'string' && (
               <a href={selected.metadata.url as string} target="_blank" rel="noreferrer" className="text-[var(--gold-primary)] underline">
                 Open source
@@ -525,6 +583,7 @@ export default function HermesViewer({
           </div>
         )}
       </div>
+      )}
 
       {/* Hover tooltip: the marker's detail, only while the cursor is on it. */}
       {hovered && (
