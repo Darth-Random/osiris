@@ -228,3 +228,43 @@ the same Viewer options): `imageryProvider` mode → 0 imagery layers,
 5. Port OSIRIS layers in AU-EM value order (HAZARD first).
 6. SA CFS place-name geocoding; then full MapLibre removal.
 7. Cesium ion terrain decision (self-host vs ion).
+
+## Markers only — labels off (5 Dec 2026, after the first on-Surface render)
+
+Dan's rule, now a viewer-wide design principle (also recorded in
+`~/workspace/osiris/layers-inventory.md`, principle 4): each active
+layer shows only a colour-coded marker for its incident or interaction
+type — no permanent labels, which occlude the map. Detail comes on
+hover (tooltip) or click (detail panel).
+
+Change (`src/components/HermesViewer.tsx`, local, uncommitted):
+- The permanent `label` on every AU incident entity is removed; the
+  colour-coded point (AWS level, white outline) is all that plots.
+- Hover: the canvas mousemove handler picks the entity under the cursor
+  and shows a tooltip beside it (colour dot + title, level · source ·
+  updated, "CLICK FOR DETAIL"); cursor becomes a pointer over a marker,
+  tooltip clears on mouseleave or when the data refreshes.
+- Click is unchanged: the app's own detail panel (level · source ·
+  updated, source link). The built-in Cesium info box is now off
+  (`infoBox: false`) — it was redundant with the app panel and its
+  sandboxed iframe errored in the console; its `description` HTML and
+  the now-unused `escapeHtml` helper are removed.
+- Applies to every layer as it is ported, not just the AU Tier 1 layer.
+
+Verification (headless Chromium, production build, 5 Dec 2026):
+- 65 on globe, all four feeds LIVE. **0 of 65 plotted entities carry a
+  label** (checked programmatically); all 65 carry a point. Markers are
+  colour-coded dots only — no permanent label text on the map.
+- Hover over a marker shows the tooltip beside the cursor (title, level,
+  source, updated, "CLICK FOR DETAIL"); canvas cursor is `pointer` over
+  a marker. Click opens the app's detail panel (level · source ·
+  updated, "Open source" link). No built-in Cesium info box in the DOM.
+- Zero page errors; the sandboxed-InfoBox console errors are gone.
+- 40 OSM tile requests, 40 fulfilled, 0 missing (via the local mirror;
+  OSM blocks this VM's egress IP — the app still requests the real OSM
+  URL). First run aborted with 0 entities: all three live feeds timed
+  out in the sandbox and the route caches even a failed payload for
+  5 min, so retries kept returning it until the TTL expired — a known
+  follow-up (serve-stale-while-revalidate), not a blocker.
+- Temporary probe hook removed; final hook-free build rebuilt and
+  serving 200. Ready to push.

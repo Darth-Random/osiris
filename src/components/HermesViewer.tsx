@@ -136,6 +136,8 @@ export default function HermesViewer({
   const [auError, setAuError] = useState<string | null>(null);
   const [sceneMode, setSceneMode] = useState<SceneMode>('3D');
   const [selected, setSelected] = useState<AuEntity | null>(null);
+  const [hovered, setHovered] = useState<{ entity: AuEntity; x: number; y: number } | null>(null);
+  const hoveredIdRef = useRef<string | null>(null);
 
   useEffect(() => { onReadyRef.current = onReady; }, [onReady]);
   useEffect(() => { onMouseCoordsRef.current = onMouseCoords; }, [onMouseCoords]);
@@ -213,7 +215,12 @@ export default function HermesViewer({
           sceneModePicker: false,
           navigationHelpButton: false,
           fullscreenButton: false,
-          infoBox: true,
+          // No built-in info box: the app shows its own detail panel on
+          // click (see `selected` below), and the built-in box's sandboxed
+          // iframe errors in the console. Markers carry no permanent label
+          // either — hover (tooltip) or click (panel) is how an incident
+          // reveals itself (viewer-wide rule, 5 Dec 2026).
+          infoBox: false,
           selectionIndicator: true,
           shouldAnimate: false,
           baseLayer: false,
@@ -256,12 +263,42 @@ export default function HermesViewer({
         viewer.scene.canvas.addEventListener('mousemove', (e: MouseEvent) => {
           const rect = viewer.scene.canvas.getBoundingClientRect();
           const pos = new C.Cartesian2(e.clientX - rect.left, e.clientY - rect.top);
+          // Hover: pick the entity under the cursor for the tooltip.
+          const picked = viewer.scene.pick(pos);
+          const pickedId = picked?.id?.id as string | undefined;
+          if (pickedId && entityByCesiumId.current.has(pickedId)) {
+            if (hoveredIdRef.current !== pickedId) {
+              hoveredIdRef.current = pickedId;
+              setHovered({
+                entity: entityByCesiumId.current.get(pickedId)!,
+                x: e.clientX - rect.left,
+                y: e.clientY - rect.top,
+              });
+            } else {
+              // Same entity, new position — move the tooltip with the cursor.
+              setHovered((h) => (h ? { ...h, x: e.clientX - rect.left, y: e.clientY - rect.top } : h));
+            }
+            viewer.scene.canvas.style.cursor = 'pointer';
+          } else {
+            if (hoveredIdRef.current !== null) {
+              hoveredIdRef.current = null;
+              setHovered(null);
+            }
+            viewer.scene.canvas.style.cursor = '';
+          }
           const cartographic = viewer.camera.pickEllipsoid(pos, viewer.scene.globe.ellipsoid);
           if (!cartographic) return;
           onMouseCoordsRef.current?.({
             lat: (cartographic.latitude * 180) / Math.PI,
             lng: (cartographic.longitude * 180) / Math.PI,
           });
+        });
+        viewer.scene.canvas.addEventListener('mouseleave', () => {
+          if (hoveredIdRef.current !== null) {
+            hoveredIdRef.current = null;
+            setHovered(null);
+          }
+          viewer.scene.canvas.style.cursor = '';
         });
         viewer.camera.moveEnd.addEventListener(() => {
           const cartographic = viewer.camera.positionCartographic;
@@ -311,11 +348,17 @@ export default function HermesViewer({
     if (!viewer || !ds || !auData) return;
     const C = window.Cesium as CesiumStatic;
     ds.entities.removeAll();
+    // Fresh data rebuilds the entities — drop any hover pointing at the old set.
+    hoveredIdRef.current = null;
+    setHovered(null);
     entityByCesiumId.current.clear();
     for (const entity of auData.entities) {
       if (entity.lat === null || entity.lng === null) continue; // panel-listed only (SA CFS)
       const level = levelOf(entity);
       const title = titleOf(entity);
+      // Markers only: a colour-coded point per AWS level, no permanent
+      // label (labels occlude the map). Detail comes from hover (tooltip)
+      // or click (detail panel below) — the viewer-wide rule.
       const cesiumEntity = ds.entities.add({
         id: entity.id,
         name: title,
@@ -326,22 +369,6 @@ export default function HermesViewer({
           outlineColor: C.Color.WHITE,
           outlineWidth: 1.5,
         },
-        label: {
-          text: title.length > 60 ? `${title.slice(0, 57)}…` : title,
-          font: '11px sans-serif',
-          showBackground: true,
-          backgroundColor: C.Color.fromCssColorString('rgba(12,14,26,0.85)'),
-          pixelOffset: new C.Cartesian2(0, -18),
-          distanceDisplayCondition: new C.DistanceDisplayCondition(0, 4_000_000),
-        },
-        description:
-          `<b>${escapeHtml(title)}</b><br/>` +
-          `Level: ${AWS_LABEL[level]}<br/>` +
-          `Source: ${escapeHtml(entity.source)}<br/>` +
-          `Updated: ${entity.lastUpdated ? escapeHtml(entity.lastUpdated) : 'unknown'}<br/>` +
-          (typeof entity.metadata.url === 'string'
-            ? `<a href="${escapeHtml(entity.metadata.url)}" target="_blank" rel="noreferrer">Source</a>`
-            : ''),
       });
       entityByCesiumId.current.set(cesiumEntity.id as string, entity);
     }
@@ -498,14 +525,23 @@ export default function HermesViewer({
           </div>
         )}
       </div>
+
+      {/* Hover tooltip: the marker's detail, only while the cursor is on it. */}
+      {hovered && (
+        <div
+          className="pointer-events-none absolute z-10 max-w-[300px] rounded-lg border border-[var(--border-primary)] bg-[rgba(12,14,26,0.94)] px-3 py-2 shadow-[0_8px_32px_rgba(0,0,0,0.6)]"
+          style={{ left: Math.min(hovered.x + 14, (typeof window !== 'undefined' ? window.innerWidth : 1920) - 314), top: hovered.y + 16 }}
+        >
+          <div className="flex items-center gap-1.5 text-[11.5px] font-medium leading-snug text-[var(--text-heading)]">
+            <span className="inline-block h-2 w-2 shrink-0 rounded-full" style={{ background: AWS_COLOR[levelOf(hovered.entity)] }} />
+            {titleOf(hovered.entity)}
+          </div>
+          <div className="mt-0.5 text-[10.5px] leading-snug text-[var(--text-secondary)]">
+            {AWS_LABEL[levelOf(hovered.entity)]} · {hovered.entity.source} · {hovered.entity.lastUpdated ? new Date(hovered.entity.lastUpdated).toLocaleString('en-AU') : 'updated unknown'}
+          </div>
+          <div className="mt-1 text-[8.5px] font-mono tracking-[0.18em] text-[var(--gold-primary)]">CLICK FOR DETAIL</div>
+        </div>
+      )}
     </div>
   );
-}
-
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
 }
