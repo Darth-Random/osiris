@@ -186,8 +186,20 @@ export default function HermesViewer({
         }
         const C = window.Cesium as CesiumStatic;
         // No Cesium ion in the critical path: never set an ion token, and
-        // always pass explicit imagery/terrain providers so the Viewer
+        // always use explicit imagery/terrain providers so the Viewer
         // never falls back to ion defaults.
+        //
+        // CesiumJS 1.107 REMOVED the Viewer's `imageryProvider` option
+        // (deprecated in 1.104): the constructor silently ignores it — the
+        // provider is constructed and discarded, the scene ends up with
+        // zero imagery layers, no tiles are ever requested, and the globe
+        // renders as a featureless blue disc. (Verified against the 1.148
+        // source: `options.imageryProvider` is only read to decide
+        // `baseLayer: false` for the widget; the layer itself is added
+        // only from `options.baseLayer`.) So pass `baseLayer: false` to
+        // suppress the ion default layer, then attach the explicit OSM
+        // provider to imageryLayers below. `terrainProvider` IS still
+        // honoured by the constructor, so it stays in the options.
         C.Ion.defaultAccessToken = undefined;
         const container = containerRef.current;
         if (!container || cancelled) return;
@@ -204,14 +216,18 @@ export default function HermesViewer({
           infoBox: true,
           selectionIndicator: true,
           shouldAnimate: false,
-          imageryProvider: new C.UrlTemplateImageryProvider({
+          baseLayer: false,
+          terrainProvider: new C.EllipsoidTerrainProvider(),
+        });
+        viewerRef.current = viewer;
+        // OSM base imagery — attached explicitly (see the note above).
+        viewer.imageryLayers.addImageryProvider(
+          new C.UrlTemplateImageryProvider({
             url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
             credit: '© OpenStreetMap contributors',
             maximumLevel: 19,
           }),
-          terrainProvider: new C.EllipsoidTerrainProvider(),
-        });
-        viewerRef.current = viewer;
+        );
         viewer.scene.globe.enableLighting = false;
         viewer.camera.setView({
           destination: C.Cartesian3.fromDegrees(AUSTRALIA_VIEW.lng, AUSTRALIA_VIEW.lat, AUSTRALIA_VIEW.height),
@@ -408,8 +424,10 @@ export default function HermesViewer({
         </div>
       )}
 
-      {/* Scene mode: 3D / 2D / Columbus — SED render order, visualisation layer */}
-      <div className="absolute right-3 top-3 z-10 flex gap-1 rounded-md border border-[var(--border-primary)] bg-[rgba(12,14,26,0.85)] p-1 backdrop-blur">
+      {/* Scene mode: 3D / 2D / Columbus — SED render order, visualisation layer.
+          top-16, not top-3: the page status bar (z-200) covers the top-right
+          corner and made these buttons unclickable. */}
+      <div className="absolute right-3 top-16 z-10 flex gap-1 rounded-md border border-[var(--border-primary)] bg-[rgba(12,14,26,0.85)] p-1 backdrop-blur">
         {(['3D', '2D', 'Columbus'] as SceneMode[]).map((mode) => (
           <button
             key={mode}

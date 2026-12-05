@@ -131,10 +131,89 @@ Upstream: `simplifaisoul/osiris` (MIT), fork `Darth-Random/osiris`.
   above is green; a visual check in a browser is the remaining
   confirmation.
 
+## Visual check fix — 5 Dec 2026 (headless Chromium)
+
+**Root cause — the Viewer `imageryProvider` option no longer exists.**
+CesiumJS **1.107 removed the Viewer's `imageryProvider` option**
+(deprecated in 1.104; CHANGES.md: "Use `options.baseLayer` instead").
+In the shipped 1.148 source (`Viewer` constructor,
+`node_modules/cesium/Build/CesiumUnminified/Cesium.js` ~line 301149),
+`options.imageryProvider` is read only to decide `baseLayer: false`
+for the CesiumWidget — the imagery layer itself is added only from
+`options.baseLayer`. The milestone-1 viewer passed the OSM provider
+as `imageryProvider`, so it was constructed and discarded: the scene
+had **zero imagery layers**, no tiles were ever requested, and the
+globe rendered as a featureless disc (pure black in 3D, flat dark blue
+in 2D). `options.terrainProvider` is still honoured, so terrain needed
+no change. Proven with a minimal reproduction (standalone page with
+the same Viewer options): `imageryProvider` mode → 0 imagery layers,
+0 tile requests, solid blue disc; `addImageryProvider` mode → 1 layer,
+59 tile requests, textured globe.
+
+**Fix — `src/components/HermesViewer.tsx` (local, uncommitted):**
+- Viewer options: `imageryProvider: new C.UrlTemplateImageryProvider(...)`
+  replaced with `baseLayer: false` (explicitly suppresses the Cesium
+  ion default world-imagery layer — passing nothing would silently
+  create it; `C.Ion.defaultAccessToken = undefined` remains). The OSM
+  provider is now attached after construction:
+  `viewer.imageryLayers.addImageryProvider(new C.UrlTemplateImageryProvider({ url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png', credit: '© OpenStreetMap contributors', maximumLevel: 19 }))`.
+  A comment in the file records the 1.104 deprecation / 1.107 removal.
+- **Second bug fixed in the same file:** the scene-mode control
+  (3D/2D/2.5D buttons, `top-3`) sat under the page status bar
+  (`z-[200]`) — Playwright hit-testing proved the SUPPORT span
+  intercepted pointer events there, so the buttons rendered but could
+  not be clicked. Moved to `top-16`; verified clickable (button box
+  y=69 after the move).
+- No ion token in the critical path; OSM imagery + ellipsoid terrain
+  unchanged; vendor assets stay generated-not-committed.
+
+**Verification — full-app run, production build, headless Chromium
+(5 Dec 2026, `~/workspace/hermes-render-test/verify-app.js`):**
+- 3D: textured globe, close-up over South-East Queensland (Toowoomba,
+  Brisbane, Gold Coast, Sunshine Coast) with AU incident markers
+  plotted and labelled; panel **"67 on globe"**; all four feeds LIVE;
+  **40 OSM tile requests, 40 fulfilled, 0 missing**.
+- 2D (viewer morph): flat textured world map, panel still **"67 on
+  globe"**; after the page bottom-bar 2D click still **"67 on globe"**,
+  **54 tile requests total, 54 fulfilled, 0 missing, no page errors**.
+- Screenshots: `~/workspace/hermes-render-test/verify-3d.png`,
+  `verify-2d.png`.
+- **Test-environment caveat (verification only, not the app):** the
+  sandbox's headless Chromium cannot complete external fetches, and
+  OSM has blocked this egress IP for tile-usage-policy violation
+  (tripped by the test barrage — it now returns a 6725-byte block
+  image); Carto basemaps return an API-key placeholder and Wikimedia
+  tiles 403 for external use. Tile bytes were therefore served from a
+  local mirror of real OpenTopoMap tiles (47 Australia-view tiles,
+  all verified loadable) with a live OpenTopoMap fallback; the app
+  code still requests the real OSM URL — only the transport was stood
+  in for. On a machine with real internet (Dan's Surface) the real
+  OSM tiles should load directly.
+- **"2D drops markers" — explained, not a 2D bug:** the panel reads
+  "0 on globe" only when `/api/au-incidents` returns no
+  coordinate-bearing entities (feeds failed at that moment). The page
+  bottom-bar 2D button only sets `mapProjection` state, which
+  HermesViewer never receives — it does not touch Cesium. Markers
+  persist through every mode change when the feeds are live.
+- **Feeds FAILED on re-poll — still open, environmental, separate
+  from this fix:** `/api/au-incidents` intermittently returns
+  RFS/VIC/CFS as `failed` (`TimeoutError: The operation was aborted
+  due to timeout`, 15 s `AbortSignal.timeout`) while direct curl to the
+  same upstreams at the same time returns 200 in 5.7–9.2 s — the
+  sandbox egress proxy is slow and 15 concurrent fetches push some
+  past 15 s. Follow-ups: stagger client poll vs server TTL,
+  serve-stale-while-revalidate, and report QLD `failed` when zero
+  councils succeed (`fetchQld` currently returns `ok` with count 0
+  even when all nine council fetches fail).
+- The temporary `window.__hermesViewer` debug hook and the minimal
+  reproduction page (`public/minimal-repro.html`) were removed after
+  verification; the final build contains neither.
+
 ## Open items
 
-- Visual browser check: globe renders, entities plot in AWS colours,
-  rain toggle and scene-mode buttons work in a real browser.
+- Visual browser check: **headless verification now done** (see "Visual
+  check fix" above — textured globe + markers in 3D and 2D). Remaining:
+  final on-Surface confirmation with real OSM tiles.
 - **RFS `category` values** — verified live at smoke test (see above).
 
 ## Next
