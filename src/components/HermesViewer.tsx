@@ -1,0 +1,493 @@
+// HERMES milestone 1 — the CesiumJS viewer.
+//
+// The fork's sole map engine (design principle 1: single engine). Replaces
+// the MapLibre viewer (OsirisMap) on the main page. CesiumJS is loaded from
+// this app's own vendor directory (tools/prepare-cesium-assets.mjs) — no
+// CDN, no Cesium ion token: OpenStreetMap imagery + ellipsoid terrain.
+//
+// Milestone 1 scope: OSM base map, 3D/2D/Columbus view switching, the
+// Australian Tier 1 incident layer (from /api/au-incidents, AWS-coded),
+// RainViewer radar as an imagery layer, and feed freshness state. Other
+// OSIRIS layers are NOT ported yet — see docs/hermes-milestone-1.md.
+'use client';
+
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { AWS_COLOR, AWS_LABEL, type AuEntity, type AuIncidentsResponse, type AwsLevel } from '@/lib/au-incidents';
+
+// CesiumJS is loaded at runtime from /vendor/cesium/<version>/Cesium.js
+// (combined UMD build), so the viewer works with the library's own
+// workers/assets served by this app. `any` here is deliberate: the UMD
+// global has no bundled types in this setup, and the viewer only touches
+// the API surface used below.
+/* eslint-disable @typescript-eslint/no-explicit-any */
+type CesiumStatic = any;
+/* eslint-enable @typescript-eslint/no-explicit-any */
+
+declare global {
+  interface Window {
+    Cesium?: CesiumStatic;
+    CESIUM_BASE_URL?: string;
+  }
+}
+
+export interface HermesViewerProps {
+  onReady?: () => void;
+  flyToLocation?: { lat: number; lng: number; zoom?: number; duration?: number; ts: number } | null;
+  onMouseCoords?: (coords: { lat: number; lng: number }) => void;
+  onViewStateChange?: (vs: { zoom: number; latitude: number }) => void;
+  onMapCenter?: (center: { lat: number; lng: number }) => void;
+  /** Australian Tier 1 incident layer. Default true. */
+  auLayerVisible?: boolean;
+  /** RainViewer radar imagery layer. Default false. */
+  rainVisible?: boolean;
+  onEntityClick?: (entity: AuEntity) => void;
+}
+
+type SceneMode = '3D' | '2D' | 'Columbus';
+
+const AU_POLL_MS = 5 * 60 * 1000;
+/** A feed whose last successful fetch is older than this reads stale. */
+const STALE_AFTER_MS = 30 * 60 * 1000;
+const AUSTRALIA_VIEW = { lng: 133.77, lat: -25.27, height: 7_500_000 };
+
+function levelOf(entity: AuEntity): AwsLevel {
+  const level = entity.metadata.awsLevel;
+  return level === 'advice' || level === 'watch_and_act' || level === 'emergency_warning'
+    ? level
+    : 'other';
+}
+
+function titleOf(entity: AuEntity): string {
+  return typeof entity.metadata.title === 'string' ? entity.metadata.title : entity.id;
+}
+
+/** Approximate Web-Mercator zoom from camera height (for the page's view state). */
+function heightToZoom(heightM: number, latDeg: number, canvasHeightPx: number): number {
+  const fovRad = (60 * Math.PI) / 180; // Cesium default frustum fov
+  const groundHeightM = 2 * heightM * Math.tan(fovRad / 2);
+  const mpp = groundHeightM / Math.max(canvasHeightPx, 1);
+  const zoom = Math.log2((156543.03392 * Math.cos((latDeg * Math.PI) / 180)) / Math.max(mpp, 0.001));
+  return Math.max(0, Math.min(19, zoom));
+}
+
+function heightForZoom(zoom: number): number {
+  // Inverse of the zoom approximation at the equator, screen-height 800 px.
+  const mpp = 156543.03392 / Math.pow(2, zoom);
+  const groundHeightM = mpp * 800;
+  return groundHeightM / (2 * Math.tan(((60 * Math.PI) / 180) / 2));
+}
+
+function feedAgeLabel(fetchedAt: string | null): string {
+  if (!fetchedAt) return 'never';
+  const ageMin = Math.max(0, Math.round((Date.now() - new Date(fetchedAt).getTime()) / 60000));
+  if (ageMin < 1) return 'just now';
+  if (ageMin === 1) return '1 min ago';
+  return `${ageMin} min ago`;
+}
+
+function FeedRow({ name, status, fetchedAt, count }: {
+  name: string;
+  status: 'ok' | 'stale' | 'failed';
+  fetchedAt: string | null;
+  count: number;
+}) {
+  const ageStale = fetchedAt !== null && Date.now() - new Date(fetchedAt).getTime() > STALE_AFTER_MS;
+  const dot =
+    status === 'failed' ? '#E53935' : status === 'stale' || ageStale ? '#FFC107' : '#4CAF50';
+  const label =
+    status === 'failed' ? 'FAILED' : status === 'stale' || ageStale ? 'STALE' : 'LIVE';
+  return (
+    <div className="flex items-center justify-between gap-2 text-[10.5px] font-mono leading-5">
+      <span className="flex items-center gap-1.5 text-[var(--text-primary)]">
+        <span className="inline-block h-2 w-2 rounded-full" style={{ background: dot }} />
+        {name}
+      </span>
+      <span className="text-[var(--text-secondary)]">
+        {label} · {count} · {feedAgeLabel(fetchedAt)}
+      </span>
+    </div>
+  );
+}
+
+export default function HermesViewer({
+  onReady,
+  flyToLocation,
+  onMouseCoords,
+  onViewStateChange,
+  onMapCenter,
+  auLayerVisible = true,
+  rainVisible = false,
+  onEntityClick,
+}: HermesViewerProps) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const viewerRef = useRef<any>(null);
+  const dataSourceRef = useRef<any>(null);
+  const rainLayerRef = useRef<any>(null);
+  const entityByCesiumId = useRef<Map<string, AuEntity>>(new Map());
+  const onReadyRef = useRef(onReady);
+  const onMouseCoordsRef = useRef(onMouseCoords);
+  const onViewStateChangeRef = useRef(onViewStateChange);
+  const onMapCenterRef = useRef(onMapCenter);
+  const onEntityClickRef = useRef(onEntityClick);
+  const readyFired = useRef(false);
+
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [auData, setAuData] = useState<AuIncidentsResponse | null>(null);
+  const [auError, setAuError] = useState<string | null>(null);
+  const [sceneMode, setSceneMode] = useState<SceneMode>('3D');
+  const [selected, setSelected] = useState<AuEntity | null>(null);
+
+  useEffect(() => { onReadyRef.current = onReady; }, [onReady]);
+  useEffect(() => { onMouseCoordsRef.current = onMouseCoords; }, [onMouseCoords]);
+  useEffect(() => { onViewStateChangeRef.current = onViewStateChange; }, [onViewStateChange]);
+  useEffect(() => { onMapCenterRef.current = onMapCenter; }, [onMapCenter]);
+  useEffect(() => { onEntityClickRef.current = onEntityClick; }, [onEntityClick]);
+
+  const fetchAu = useCallback(async () => {
+    try {
+      const res = await fetch('/api/au-incidents', { cache: 'no-store' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const body = (await res.json()) as AuIncidentsResponse;
+      setAuData(body);
+      setAuError(null);
+    } catch (e) {
+      setAuError(e instanceof Error ? e.message : String(e));
+    }
+  }, []);
+
+  // ── Viewer lifecycle: load Cesium UMD, create the globe, wire events ──
+  useEffect(() => {
+    let cancelled = false;
+    let viewer: any = null;
+    let auTimer: ReturnType<typeof setInterval> | undefined;
+
+    const init = async () => {
+      try {
+        const Cesium = window.Cesium;
+        if (!Cesium) {
+          const manifest = await fetch('/vendor/cesium/current.json', { cache: 'no-store' });
+          if (!manifest.ok) throw new Error('Cesium assets not staged (missing /vendor/cesium/current.json — run npm run dev/build so the prepare script stages them)');
+          const { version } = (await manifest.json()) as { version: string };
+          const base = `/vendor/cesium/${version}/`;
+          window.CESIUM_BASE_URL = base;
+          await new Promise<void>((resolve, reject) => {
+            const link = document.createElement('link');
+            link.rel = 'stylesheet';
+            link.href = `${base}Widgets/widgets.css`;
+            document.head.appendChild(link);
+            const script = document.createElement('script');
+            script.src = `${base}Cesium.js`;
+            script.onload = () => resolve();
+            script.onerror = () => reject(new Error(`failed to load ${base}Cesium.js`));
+            document.head.appendChild(script);
+          });
+          if (cancelled) return;
+          if (!window.Cesium) throw new Error('Cesium.js loaded but window.Cesium is missing');
+        }
+        const C = window.Cesium as CesiumStatic;
+        // No Cesium ion in the critical path: never set an ion token, and
+        // always pass explicit imagery/terrain providers so the Viewer
+        // never falls back to ion defaults.
+        C.Ion.defaultAccessToken = undefined;
+        const container = containerRef.current;
+        if (!container || cancelled) return;
+
+        viewer = new C.Viewer(container, {
+          animation: false,
+          timeline: false,
+          baseLayerPicker: false,
+          geocoder: false,
+          homeButton: false,
+          sceneModePicker: false,
+          navigationHelpButton: false,
+          fullscreenButton: false,
+          infoBox: true,
+          selectionIndicator: true,
+          shouldAnimate: false,
+          imageryProvider: new C.UrlTemplateImageryProvider({
+            url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+            credit: '© OpenStreetMap contributors',
+            maximumLevel: 19,
+          }),
+          terrainProvider: new C.EllipsoidTerrainProvider(),
+        });
+        viewerRef.current = viewer;
+        viewer.scene.globe.enableLighting = false;
+        viewer.camera.setView({
+          destination: C.Cartesian3.fromDegrees(AUSTRALIA_VIEW.lng, AUSTRALIA_VIEW.lat, AUSTRALIA_VIEW.height),
+        });
+
+        const ds = new C.CustomDataSource('au-incidents');
+        viewer.dataSources.add(ds);
+        dataSourceRef.current = ds;
+
+        // Click an incident: select it (built-in info box shows the
+        // description) and hand the entity up to the page.
+        viewer.screenSpaceEventHandler.setInputAction((click: { position: any }) => {
+          const picked = viewer.scene.pick(click.position);
+          const cesiumId = picked?.id?.id as string | undefined;
+          if (cesiumId && entityByCesiumId.current.has(cesiumId)) {
+            const entity = entityByCesiumId.current.get(cesiumId)!;
+            setSelected(entity);
+            onEntityClickRef.current?.(entity);
+          } else {
+            setSelected(null);
+          }
+        }, C.ScreenSpaceEventType.LEFT_CLICK);
+
+        // Mouse coordinates + view state, for the page HUD (same contract
+        // OsirisMap provided).
+        viewer.scene.canvas.addEventListener('mousemove', (e: MouseEvent) => {
+          const rect = viewer.scene.canvas.getBoundingClientRect();
+          const pos = new C.Cartesian2(e.clientX - rect.left, e.clientY - rect.top);
+          const cartographic = viewer.camera.pickEllipsoid(pos, viewer.scene.globe.ellipsoid);
+          if (!cartographic) return;
+          onMouseCoordsRef.current?.({
+            lat: (cartographic.latitude * 180) / Math.PI,
+            lng: (cartographic.longitude * 180) / Math.PI,
+          });
+        });
+        viewer.camera.moveEnd.addEventListener(() => {
+          const cartographic = viewer.camera.positionCartographic;
+          const lat = (cartographic.latitude * 180) / Math.PI;
+          const lng = (cartographic.longitude * 180) / Math.PI;
+          const height = cartographic.height;
+          onViewStateChangeRef.current?.({
+            zoom: heightToZoom(height, lat, viewer.scene.canvas.clientHeight || 800),
+            latitude: lat,
+          });
+          onMapCenterRef.current?.({ lat, lng });
+        });
+
+        // First rendered frame = the map is ready (the splash waits on this).
+        const removePostRender = viewer.scene.postRender.addEventListener(() => {
+          if (readyFired.current) return;
+          readyFired.current = true;
+          removePostRender();
+          onReadyRef.current?.();
+        });
+
+        void fetchAu();
+        auTimer = setInterval(() => void fetchAu(), AU_POLL_MS);
+      } catch (e) {
+        if (!cancelled) setLoadError(e instanceof Error ? e.message : String(e));
+      }
+    };
+
+    void init();
+    return () => {
+      cancelled = true;
+      if (auTimer) clearInterval(auTimer);
+      try {
+        if (viewer) viewer.destroy();
+      } catch { /* already destroyed */ }
+      viewerRef.current = null;
+      dataSourceRef.current = null;
+      rainLayerRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // ── AU incidents → Cesium entities, styled by AWS severity ──
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    const ds = dataSourceRef.current;
+    if (!viewer || !ds || !auData) return;
+    const C = window.Cesium as CesiumStatic;
+    ds.entities.removeAll();
+    entityByCesiumId.current.clear();
+    for (const entity of auData.entities) {
+      if (entity.lat === null || entity.lng === null) continue; // panel-listed only (SA CFS)
+      const level = levelOf(entity);
+      const title = titleOf(entity);
+      const cesiumEntity = ds.entities.add({
+        id: entity.id,
+        name: title,
+        position: C.Cartesian3.fromDegrees(entity.lng, entity.lat),
+        point: {
+          pixelSize: 12,
+          color: C.Color.fromCssColorString(AWS_COLOR[level]),
+          outlineColor: C.Color.WHITE,
+          outlineWidth: 1.5,
+        },
+        label: {
+          text: title.length > 60 ? `${title.slice(0, 57)}…` : title,
+          font: '11px sans-serif',
+          showBackground: true,
+          backgroundColor: C.Color.fromCssColorString('rgba(12,14,26,0.85)'),
+          pixelOffset: new C.Cartesian2(0, -18),
+          distanceDisplayCondition: new C.DistanceDisplayCondition(0, 4_000_000),
+        },
+        description:
+          `<b>${escapeHtml(title)}</b><br/>` +
+          `Level: ${AWS_LABEL[level]}<br/>` +
+          `Source: ${escapeHtml(entity.source)}<br/>` +
+          `Updated: ${entity.lastUpdated ? escapeHtml(entity.lastUpdated) : 'unknown'}<br/>` +
+          (typeof entity.metadata.url === 'string'
+            ? `<a href="${escapeHtml(entity.metadata.url)}" target="_blank" rel="noreferrer">Source</a>`
+            : ''),
+      });
+      entityByCesiumId.current.set(cesiumEntity.id as string, entity);
+    }
+  }, [auData]);
+
+  // ── AU layer toggle ──
+  useEffect(() => {
+    const ds = dataSourceRef.current;
+    if (!ds) return;
+    ds.show = auLayerVisible;
+  }, [auLayerVisible]);
+
+  // ── RainViewer radar as an imagery layer (latest frame) ──
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    if (!viewer) return;
+    const C = window.Cesium as CesiumStatic;
+    if (!rainVisible) {
+      if (rainLayerRef.current) {
+        viewer.imageryLayers.remove(rainLayerRef.current);
+        rainLayerRef.current = null;
+      }
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch('/api/rain', { cache: 'no-store' });
+        if (!res.ok) return;
+        const body = (await res.json()) as { host: string; frames: { time: number; path: string }[] };
+        const latest = body.frames?.[body.frames.length - 1];
+        if (!latest || cancelled) return;
+        if (rainLayerRef.current) viewer.imageryLayers.remove(rainLayerRef.current);
+        rainLayerRef.current = viewer.imageryLayers.addImageryProvider(
+          new C.UrlTemplateImageryProvider({
+            url: `${body.host}${latest.path}/256/{z}/{x}/{y}/2/1_1.png`,
+            tilingScheme: new C.WebMercatorTilingScheme(),
+            alpha: 0.55,
+            credit: 'RainViewer',
+          }),
+        );
+      } catch { /* radar unavailable — the layer stays off */ }
+    })();
+    return () => { cancelled = true; };
+  }, [rainVisible]);
+
+  // ── Fly-to (search, OI, directions) ──
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    if (!viewer || !flyToLocation) return;
+    const C = window.Cesium as CesiumStatic;
+    const height = flyToLocation.zoom !== undefined ? heightForZoom(flyToLocation.zoom) : 500_000;
+    viewer.camera.flyTo({
+      destination: C.Cartesian3.fromDegrees(flyToLocation.lng, flyToLocation.lat, height),
+      duration: (flyToLocation.duration ?? 2000) / 1000,
+    });
+  }, [flyToLocation]);
+
+  // ── Scene mode: 3D / 2D / Columbus ──
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    if (!viewer) return;
+    const C = window.Cesium as CesiumStatic;
+    if (sceneMode === '3D') viewer.scene.morphTo3D(1.5);
+    else if (sceneMode === '2D') viewer.scene.morphTo2D(1.5);
+    else viewer.scene.morphToColumbusView(1.5);
+  }, [sceneMode]);
+
+  const plotted = auData?.entities.filter((e) => e.lat !== null && e.lng !== null) ?? [];
+  const unplotted = auData?.entities.filter((e) => e.lat === null || e.lng === null) ?? [];
+  const feeds = auData?.feeds;
+
+  return (
+    <div className="absolute inset-0">
+      <div ref={containerRef} className="absolute inset-0" />
+      {loadError && (
+        <div className="absolute left-1/2 top-1/2 z-20 max-w-md -translate-x-1/2 -translate-y-1/2 rounded-lg border border-red-500/50 bg-[rgba(20,8,8,0.92)] px-4 py-3 text-[12px] leading-relaxed text-red-200">
+          <div className="font-mono font-bold tracking-widest">HERMES VIEWER FAILED TO LOAD</div>
+          <div className="mt-1">{loadError}</div>
+        </div>
+      )}
+
+      {/* Scene mode: 3D / 2D / Columbus — SED render order, visualisation layer */}
+      <div className="absolute right-3 top-3 z-10 flex gap-1 rounded-md border border-[var(--border-primary)] bg-[rgba(12,14,26,0.85)] p-1 backdrop-blur">
+        {(['3D', '2D', 'Columbus'] as SceneMode[]).map((mode) => (
+          <button
+            key={mode}
+            type="button"
+            onClick={() => setSceneMode(mode)}
+            aria-pressed={sceneMode === mode}
+            className={`rounded px-2.5 py-1 font-mono text-[10px] tracking-[0.18em] ${
+              sceneMode === mode ? 'bg-[var(--gold-primary)]/20 text-[var(--gold-light)]' : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            {mode === 'Columbus' ? '2.5D' : mode}
+          </button>
+        ))}
+      </div>
+
+      {/* AU Tier 1 layer panel: freshness per feed + unplotted warnings */}
+      <div className="absolute left-3 top-3 z-10 w-[min(88vw,320px)] rounded-lg border border-[var(--border-primary)] bg-[rgba(12,14,26,0.88)] px-3 py-2 backdrop-blur">
+        <div className="flex items-center justify-between">
+          <span className="font-mono text-[10px] font-bold tracking-[0.2em] text-[var(--gold-primary)]">AU INCIDENTS — TIER 1</span>
+          <span className="font-mono text-[10px] text-[var(--text-secondary)]">
+            {auData ? `${plotted.length} on globe` : auError ? 'FEED ERROR' : 'LOADING…'}
+          </span>
+        </div>
+        {feeds && (
+          <div className="mt-1">
+            <FeedRow name="NSW RFS" status={feeds.nsw_rfs.status} fetchedAt={feeds.nsw_rfs.fetchedAt} count={feeds.nsw_rfs.count} />
+            <FeedRow name="VicEmergency" status={feeds.vic.status} fetchedAt={feeds.vic.fetchedAt} count={feeds.vic.count} />
+            <FeedRow name="SA CFS" status={feeds.sa_cfs.status} fetchedAt={feeds.sa_cfs.fetchedAt} count={feeds.sa_cfs.count} />
+            <FeedRow name="QLD dashboards" status={feeds.qld.status} fetchedAt={feeds.qld.fetchedAt} count={feeds.qld.count} />
+          </div>
+        )}
+        {auError && !auData && (
+          <div className="mt-1 text-[10.5px] leading-snug text-red-300">Could not load incidents: {auError}</div>
+        )}
+        {unplotted.length > 0 && (
+          <div className="mt-2 border-t border-[var(--border-primary)] pt-1.5">
+            <div className="font-mono text-[9px] tracking-[0.18em] text-[var(--text-secondary)]">WARNINGS WITHOUT A LOCATION (NO COORDINATES IN FEED)</div>
+            {unplotted.slice(0, 6).map((e) => (
+              <button
+                key={e.id}
+                type="button"
+                onClick={() => setSelected(e)}
+                className="mt-1 flex w-full items-start gap-1.5 text-left text-[10.5px] leading-snug text-[var(--text-primary)] hover:text-[var(--gold-light)]"
+              >
+                <span className="mt-1 inline-block h-2 w-2 shrink-0 rounded-full" style={{ background: AWS_COLOR[levelOf(e)] }} />
+                <span>{titleOf(e)}</span>
+              </button>
+            ))}
+            {unplotted.length > 6 && (
+              <div className="mt-1 text-[10px] text-[var(--text-secondary)]">+ {unplotted.length - 6} more</div>
+            )}
+          </div>
+        )}
+        {selected && (
+          <div className="mt-2 rounded border border-[var(--border-active)] bg-[rgba(255,255,255,0.04)] px-2 py-1.5 text-[10.5px] leading-snug">
+            <div className="flex items-center gap-1.5 font-medium text-[var(--text-heading)]">
+              <span className="inline-block h-2 w-2 rounded-full" style={{ background: AWS_COLOR[levelOf(selected)] }} />
+              {titleOf(selected)}
+            </div>
+            <div className="mt-0.5 text-[var(--text-secondary)]">
+              {AWS_LABEL[levelOf(selected)]} · {selected.source} · {selected.lastUpdated ? new Date(selected.lastUpdated).toLocaleString('en-AU') : 'updated unknown'}
+            </div>
+            {typeof selected.metadata.url === 'string' && (
+              <a href={selected.metadata.url as string} target="_blank" rel="noreferrer" className="text-[var(--gold-primary)] underline">
+                Open source
+              </a>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
