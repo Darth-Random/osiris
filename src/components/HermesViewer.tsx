@@ -12,7 +12,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AWS_COLOR, AWS_LABEL, type AuEntity, type AuIncidentsResponse, type AwsLevel } from '@/lib/au-incidents';
+import { AWS_COLOR, AWS_LABEL, FDR_COLOR, type AuEntity, type AuIncidentsResponse, type AwsLevel } from '@/lib/au-incidents';
 
 // CesiumJS is loaded at runtime from /vendor/cesium/<version>/Cesium.js
 // (combined UMD build), so the viewer works with the library's own
@@ -462,8 +462,14 @@ export default function HermesViewer({
   }, [sceneMode]);
 
   const plotted = auData?.entities.filter((e) => e.lat !== null && e.lng !== null) ?? [];
-  const unplotted = auData?.entities.filter((e) => e.lat === null || e.lng === null) ?? [];
+  // BOM warnings are panel-listed by design (no coordinates in the CAP
+  // feed) and number ~150 — sort them after the state warnings in the
+  // unplotted list so they don't crowd out the plotted-missing items.
+  const unplotted = (auData?.entities.filter((e) => e.lat === null || e.lng === null) ?? [])
+    .slice()
+    .sort((a, b) => (a.type === 'bom-cap' ? 1 : 0) - (b.type === 'bom-cap' ? 1 : 0));
   const feeds = auData?.feeds;
+  const fireDanger = auData?.fireDanger ?? [];
 
   return (
     <div className="absolute inset-0">
@@ -539,6 +545,42 @@ export default function HermesViewer({
             <FeedRow name="WA DFES" status={feeds.wa.status} fetchedAt={feeds.wa.fetchedAt} count={feeds.wa.count} />
             <FeedRow name="TasALERT" status={feeds.tas.status} fetchedAt={feeds.tas.fetchedAt} count={feeds.tas.count} />
             <FeedRow name="NSW SES" status={feeds.ses.status} fetchedAt={feeds.ses.fetchedAt} count={feeds.ses.count} />
+            <FeedRow name="BOM warnings" status={feeds.bom.status} fetchedAt={feeds.bom.fetchedAt} count={feeds.bom.count} />
+            <FeedRow name="NSW fire danger" status={feeds.nsw_fdr.status} fetchedAt={feeds.nsw_fdr.fetchedAt} count={feeds.nsw_fdr.count} />
+          </div>
+        )}
+        {fireDanger.length > 0 && (
+          <div className="mt-2 border-t border-[var(--border-primary)] pt-1.5">
+            <div className="font-mono text-[9px] tracking-[0.18em] text-[var(--text-secondary)]">FIRE DANGER — AFDRS (TODAY)</div>
+            <div className="mt-1 max-h-44 overflow-y-auto pr-1">
+              {(['NSW', 'VIC', 'QLD'] as const).map((state) => {
+                const rows = fireDanger.filter((r) => r.state === state);
+                if (rows.length === 0) return null;
+                return (
+                  <div key={state} className="mt-1">
+                    <div className="font-mono text-[9px] tracking-[0.18em] text-[var(--text-secondary)]">{state}</div>
+                    {rows.map((r) => (
+                      <div key={`${r.state}-${r.district}`} className="flex items-center justify-between gap-2 text-[10.5px] leading-5">
+                        <span className="truncate text-[var(--text-primary)]">{r.district}</span>
+                        <span className="flex shrink-0 items-center gap-1.5 font-mono">
+                          {r.fireBan === true && (
+                            <span className="rounded bg-[#E53935] px-1 text-[9px] font-bold text-white">TFB</span>
+                          )}
+                          <span className="inline-block h-2 w-2 rounded-full" style={{ background: FDR_COLOR[r.rating.toUpperCase()] ?? '#9E9E9E' }} />
+                          <span className="text-[var(--text-primary)]">{r.rating}</span>
+                          {r.tomorrow && (
+                            <span className="text-[var(--text-secondary)]">→ {r.tomorrow}</span>
+                          )}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                );
+              })}
+            </div>
+            <div className="mt-1 text-[9.5px] leading-snug text-[var(--text-secondary)]">
+              Rating is today&apos;s AFDRS forecast; → is tomorrow. TFB = total fire ban in force. SA / WA / TAS / NT not covered — no public feed. (The NSW feed also carries the ACT district.)
+            </div>
           </div>
         )}
         {auError && !auData && (

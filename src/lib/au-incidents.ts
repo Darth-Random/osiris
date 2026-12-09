@@ -13,6 +13,29 @@
 //                https://api.emergency.wa.gov.au/v1/incidents
 //   TasALERT     https://alert.tas.gov.au/data/data.geojson
 //   NSW SES      https://hazardwatch.gov.au/app-api/alerts
+//   BOM (WMO)    https://severeweather.wmo.int/v2/cap-alerts/au-bom-en/rss.xml
+//                BOM CAP alerts republished by WMO (bom.gov.au blocks
+//                scraping, 403 — see milestone-2 notes). RSS items carry
+//                title/description/pubDate/link to the full CAP XML;
+//                CAP <area> holds AMOC geocodes only, no polygon/circle,
+//                so BOM warnings are panel-listed, never plotted.
+//   NSW FDR      https://www.rfs.nsw.gov.au/feeds/fdrToban.xml
+//                (AFDRS ratings today+tomorrow + total fire bans, 21 districts)
+//   VIC FDR      VicEmergency osom-geojson.json top-level
+//                properties.conditions (fdr + tfb per district, today +
+//                forecasts) — same fetch as VicEmergency, no new endpoint.
+//                Cross-checked 9 Dec 2026 against the CFA RSS
+//                (cfa.vic.gov.au/cfa/rssfeed/tfbfdrforecast_rss.xml):
+//                identical values. CFA RSS is the fallback, not polled.
+//   QLD FDR      QIT Plus fireDangerRating (Toowoomba dashboard only —
+//                2 districts: Darling Downs and Granite Belt, Wide Bay
+//                and Burnett). Other councils' endpoints fail or return
+//                HTML; QLD stays partial.
+//   SA / WA / TAS / ACT / NT FDR — NO clean public machine-readable feed
+//                found 9 Dec 2026 (SA CFS publishes an HTML table only;
+//                WA Emergency WA RSS/CAP feed URLs not discoverable from
+//                its JS shell, and SLIP access is gated). Pending, not
+//                wired. See docs/hermes-milestone-2.md.
 //
 // Entity shape follows the SED unified Entity model:
 //   id, type, lat, lng, altitude?, source, metadata, lastUpdated
@@ -40,7 +63,7 @@ export const AWS_COLOR: Record<AwsLevel, string> = {
 
 export interface AuEntity {
   id: string;
-  type: 'nsw-rfs' | 'vic-emergency' | 'sa-cfs' | 'qld-bulletin' | 'qfd-warning' | 'bom-warning' | 'wa-dfes' | 'tas-alert' | 'nsw-ses';
+  type: 'nsw-rfs' | 'vic-emergency' | 'sa-cfs' | 'qld-bulletin' | 'qfd-warning' | 'bom-warning' | 'wa-dfes' | 'tas-alert' | 'nsw-ses' | 'bom-cap';
   lat: number | null;
   lng: number | null;
   altitude?: number;
@@ -48,6 +71,30 @@ export interface AuEntity {
   metadata: Record<string, unknown>;
   lastUpdated: string | null;
 }
+
+/** One AFDRS fire-danger rating row: a state fire-weather district for
+ *  one day. `rating` is the AFDRS word as published (MODERATE / HIGH /
+ *  EXTREME / CATASTROPHIC / NO RATING, case normalised at display).
+ *  `fireBan` is true/false when the source states it, null when the
+ *  source carries no total-fire-ban field (QLD). `tomorrow` is the next
+ *  day's rating when the source publishes it (NSW, VIC), else null. */
+export interface FireDangerRow {
+  district: string;
+  day: string;
+  rating: string;
+  state: 'NSW' | 'VIC' | 'QLD';
+  fireBan: boolean | null;
+  tomorrow: string | null;
+}
+
+/** AFDRS rating colours (the published AFDRS scale). */
+export const FDR_COLOR: Record<string, string> = {
+  MODERATE: '#4CAF50',
+  HIGH: '#FFC107',
+  EXTREME: '#FF6D00',
+  CATASTROPHIC: '#E53935',
+  'NO RATING': '#9E9E9E',
+};
 
 export interface FeedStatus {
   status: 'ok' | 'stale' | 'failed';
@@ -61,9 +108,9 @@ export interface FeedStatus {
 export interface AuIncidentsResponse {
   generatedAt: string;
   entities: AuEntity[];
-  feeds: Record<'nsw_rfs' | 'vic' | 'sa_cfs' | 'qld' | 'wa' | 'tas' | 'ses', FeedStatus>;
-  /** QLD fire danger ratings (district/day/rating), not incidents. */
-  fireDanger: { district: string; day: string; rating: string }[];
+  feeds: Record<'nsw_rfs' | 'vic' | 'sa_cfs' | 'qld' | 'wa' | 'tas' | 'ses' | 'bom' | 'nsw_fdr', FeedStatus>;
+  /** AFDRS fire danger ratings (state/district/day/rating), not incidents. */
+  fireDanger: FireDangerRow[];
 }
 
 /** Map free text onto an AWS level by substring. Returns 'other' when
@@ -383,7 +430,7 @@ export function normaliseQldBom(doc: unknown): AuEntity[] {
   });
 }
 
-export function normaliseFireDanger(doc: unknown): { district: string; day: string; rating: string }[] {
+export function normaliseFireDanger(doc: unknown): FireDangerRow[] {
   const rows = (doc as { Data?: unknown[] } | null)?.Data ?? [];
   return rows
     .map((r) => {
@@ -391,10 +438,172 @@ export function normaliseFireDanger(doc: unknown): { district: string; day: stri
       return {
         district: String(row.District_Name ?? ''),
         day: String(row.Day ?? ''),
-        rating: String(row.FDR ?? ''),
+        rating: String(row.FDR ?? '').toUpperCase(),
+        state: 'QLD' as const,
+        // The QIT Plus feed carries no total-fire-ban field.
+        fireBan: null,
+        tomorrow: null,
       };
     })
     .filter((r) => r.district && r.rating);
+}
+
+// ── BOM warnings via the WMO CAP aggregator ──────────────────────────────
+// RSS 2.0, no key: https://severeweather.wmo.int/v2/cap-alerts/au-bom-en/rss.xml
+// — the WMO severe-weather hub republishing BOM's official CAP alerts.
+// bom.gov.au itself blocks scraping (403 on the fwo XML products, verified
+// 9 Dec 2026), so this public mirror of BOM's own alerts is the only
+// machine-readable route. WMO is an intergovernmental public hub, not a
+// commercial service; no key, no account, no vendor lock-in — but it IS
+// foreign-hosted, which the sovereign-capability principle notes: if BOM
+// ever publishes a direct public CAP feed, switch to it (see
+// docs/hermes-milestone-2.md).
+//
+// Shape: 500 items, rolling ~8 days. Each item: title (warning + forecast
+// districts), description, pubDate, link (full CAP XML), guid
+// (AusBoM-<product>-<ISO timestamp>). The CAP XML's <area> carries AMOC
+// geocodes only — no polygon/circle — so BOM warnings have no coordinates
+// and are panel-listed, like the QLD BOM warnings. BOM warnings carry no
+// AWS level: awsLevel is 'other', explicitly, never mapped — a BOM
+// "Severe Thunderstorm Warning" is not an AWS warning.
+//
+// Window: items published in the last 72 h. Titles starting with
+// "Cancellation" are skipped (they cancel an earlier warning, they are not
+// a live warning — and the original still shows if inside the window, a
+// known limitation of an RSS with no per-item status). Re-issues of the
+// same warning share a title: dedupe by title, keeping the newest.
+export interface BomCapItem {
+  title?: string;
+  description?: string;
+  link?: string;
+  pubDate?: string;
+  guid?: string;
+}
+
+const BOM_WINDOW_MS = 72 * 60 * 60 * 1000;
+
+export function normaliseBomCap(items: BomCapItem[], nowMs = Date.now()): AuEntity[] {
+  const byTitle = new Map<string, BomCapItem>();
+  for (const item of items) {
+    const title = (item.title ?? '').trim();
+    if (!title || title.startsWith('Cancellation')) continue;
+    const pub = item.pubDate ? new Date(item.pubDate).getTime() : NaN;
+    if (Number.isNaN(pub) || nowMs - pub > BOM_WINDOW_MS || pub > nowMs + 60 * 1000) continue;
+    const prev = byTitle.get(title);
+    if (prev) {
+      const prevPub = prev.pubDate ? new Date(prev.pubDate).getTime() : NaN;
+      if (!Number.isNaN(prevPub) && prevPub >= pub) continue;
+    }
+    byTitle.set(title, item);
+  }
+  const out: AuEntity[] = [];
+  for (const item of byTitle.values()) {
+    const title = (item.title ?? 'BOM warning').trim();
+    // Event type from the title's leading phrase, e.g. "Severe
+    // Thunderstorm Warning", "Extreme Fire Weather Warning", "Flood
+    // Warning". Falls back to the full title's first words.
+    const event = title.split(' for ')[0].trim();
+    out.push({
+      id: `bom-cap:${String(item.guid ?? item.link ?? title)}`,
+      type: 'bom-cap',
+      lat: null,
+      lng: null,
+      source: 'Bureau of Meteorology',
+      metadata: {
+        title,
+        event,
+        description: typeof item.description === 'string' ? item.description : null,
+        // BOM warnings are not AWS warnings — never map a level.
+        awsLevel: 'other' as AwsLevel,
+        url: typeof item.link === 'string' ? item.link : 'http://www.bom.gov.au/australia/warnings/',
+      },
+      lastUpdated: iso(item.pubDate),
+    });
+  }
+  // Newest first — the panel's unplotted list takes the first few.
+  out.sort((a, b) => (b.lastUpdated ?? '').localeCompare(a.lastUpdated ?? ''));
+  return out;
+}
+
+// ── NSW fire danger ratings + total fire bans (RFS fdrToban.xml) ────────
+// Public XML, no key: <FireDangerMap><District><Name>…</Name>
+// <RegionNumber>…</RegionNumber><Councils>…</Councils>
+// <DangerLevelToday>MODERATE|HIGH|EXTREME|CATASTROPHIC|NO RATING</…>
+// <DangerLevelTomorrow>…</…><FireBanToday>Yes|No</…>
+// <FireBanTomorrow>Yes|No</…></District>… — 21 districts, all of NSW.
+// Ratings are the AFDRS words; a total fire ban is a separate legal
+// control, so it is carried as its own flag, never folded into the rating.
+export function parseNswFdrXml(xml: string): FireDangerRow[] {
+  const out: FireDangerRow[] = [];
+  const field = (block: string, tag: string): string | null => {
+    const m = block.match(new RegExp(`<${tag}>([^<]*)</${tag}>`));
+    return m ? m[1].trim() : null;
+  };
+  for (const m of xml.matchAll(/<District>([\s\S]*?)<\/District>/g)) {
+    const block = m[1];
+    const district = field(block, 'Name');
+    const rating = field(block, 'DangerLevelToday');
+    if (!district || !rating) continue;
+    const ban = field(block, 'FireBanToday');
+    out.push({
+      district,
+      day: 'Today',
+      rating: rating.toUpperCase(),
+      state: 'NSW',
+      fireBan: ban === null ? null : ban.toLowerCase() === 'yes',
+      tomorrow: field(block, 'DangerLevelTomorrow')?.toUpperCase() ?? null,
+    });
+  }
+  return out;
+}
+
+// ── VIC fire danger ratings + total fire bans (VicEmergency osom) ───────
+// No new fetch: the osom-geojson.json HERMES already polls carries
+// top-level properties.conditions — { fdr: {district: RATING},
+// tfb: {district: "YES - TOTAL FIRE BAN" | "NO - RESTRICTIONS MAY
+// APPLY"}, forecasts: [{date, fdr, tfb, ...}] }. Cross-checked 9 Dec
+// 2026 against the CFA RSS (tfbfdrforecast_rss.xml): identical values.
+// `tfb` "YES…" is a ban; anything starting "NO" is not. Tomorrow comes
+// from the forecasts array entry dated after today's.
+export function normaliseVicFdr(doc: unknown): FireDangerRow[] {
+  const props = (doc as { properties?: Record<string, unknown> } | null)?.properties ?? {};
+  const cond = (props.conditions ?? {}) as Record<string, unknown>;
+  const fdr = (cond.fdr ?? {}) as Record<string, unknown>;
+  const tfb = (cond.tfb ?? {}) as Record<string, unknown>;
+  const forecasts = Array.isArray(cond.forecasts) ? cond.forecasts : [];
+  // Tomorrow's ratings: the forecast entry dated after the first entry.
+  let tomorrowFdr: Record<string, unknown> = {};
+  let tomorrowTfb: Record<string, unknown> = {};
+  if (forecasts.length >= 2) {
+    const first = forecasts[0] as Record<string, unknown>;
+    const later = forecasts.slice(1).find((f) => {
+      const d = (f as Record<string, unknown>).date;
+      return typeof d === 'string' && typeof first.date === 'string' && d > (first.date as string);
+    }) as Record<string, unknown> | undefined;
+    if (later) {
+      tomorrowFdr = (later.fdr ?? {}) as Record<string, unknown>;
+      tomorrowTfb = (later.tfb ?? {}) as Record<string, unknown>;
+    }
+  }
+  const out: FireDangerRow[] = [];
+  for (const [district, rating] of Object.entries(fdr)) {
+    if (typeof rating !== 'string' || !rating) continue;
+    const banRaw = tfb[district];
+    const banTomorrowRaw = tomorrowTfb[district];
+    out.push({
+      district,
+      day: 'Today',
+      rating: rating.toUpperCase(),
+      state: 'VIC',
+      fireBan: typeof banRaw === 'string' ? banRaw.trim().toUpperCase().startsWith('YES') : null,
+      tomorrow:
+        typeof tomorrowFdr[district] === 'string'
+          ? (tomorrowFdr[district] as string).toUpperCase()
+          : null,
+    });
+    void banTomorrowRaw;
+  }
+  return out;
 }
 
 // ── WA DFES (Emergency WA) ───────────────────────────────────────────────

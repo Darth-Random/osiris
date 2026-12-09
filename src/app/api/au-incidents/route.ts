@@ -1,10 +1,18 @@
 // HERMES milestone 1 — GET /api/au-incidents
+// (milestone 2 adds BOM warnings + AFDRS fire danger; see below)
 //
-// Server-side aggregation of the seven Tier 1 Australian authoritative
+// Server-side aggregation of the Tier 1 Australian authoritative
 // warning feeds, normalised to the SED unified Entity model. All feeds are
 // public and keyless. Feeds are fetched in parallel with a 15 s timeout
 // each; one dead feed never fails the whole response — its status is
 // reported as failed/stale and the feeds that worked still return data.
+//
+// Milestone 2 (9 Dec 2026): BOM warnings via the WMO CAP aggregator
+// (bom.gov.au blocks scraping) as panel-listed entities, and AFDRS fire
+// danger ratings for NSW (RFS fdrToban.xml), VIC (VicEmergency osom
+// conditions) and QLD (QIT Plus, as before) in `fireDanger`. SA/WA/TAS/
+// ACT/NT fire danger has no clean public feed — pending, see
+// docs/hermes-milestone-2.md.
 //
 // Freshness: a 5-minute server-side cache. On a failed refresh the last
 // good payload is served with per-feed status 'stale' and servedFromCache.
@@ -31,10 +39,15 @@ import {
   normaliseWaIncidents,
   normaliseTas,
   normaliseSes,
+  normaliseBomCap,
+  parseNswFdrXml,
+  normaliseVicFdr,
   type AuEntity,
   type AuIncidentsResponse,
   type CfsEntry,
+  type BomCapItem,
   type FeedStatus,
+  type FireDangerRow,
 } from '@/lib/au-incidents';
 
 export const dynamic = 'force-dynamic';
@@ -51,6 +64,12 @@ const WA_WARNINGS_URL = 'https://api.emergency.wa.gov.au/v1/warnings';
 const WA_INCIDENTS_URL = 'https://api.emergency.wa.gov.au/v1/incidents';
 const TAS_URL = 'https://alert.tas.gov.au/data/data.geojson';
 const SES_URL = 'https://hazardwatch.gov.au/app-api/alerts';
+// BOM warnings via the WMO CAP aggregator (bom.gov.au blocks scraping,
+// 403 — verified 9 Dec 2026). Public RSS, no key. See lib/au-incidents.ts
+// (normaliseBomCap) and docs/hermes-milestone-2.md for the trade-off note.
+const BOM_URL = 'https://severeweather.wmo.int/v2/cap-alerts/au-bom-en/rss.xml';
+// NSW AFDRS ratings + total fire bans (RFS). Public XML, no key.
+const NSW_FDR_URL = 'https://www.rfs.nsw.gov.au/feeds/fdrToban.xml';
 
 // QIT Plus council disaster dashboards. Toowoomba (TR) carries the extra
 // BOM / fireDetailed / fireDangerRating endpoints; the other councils are
@@ -127,13 +146,17 @@ async function fetchRfs(): Promise<{ entities: AuEntity[]; status: FeedStatus }>
   }
 }
 
-async function fetchVic(): Promise<{ entities: AuEntity[]; status: FeedStatus }> {
+async function fetchVic(): Promise<{ entities: AuEntity[]; fireDanger: FireDangerRow[]; status: FeedStatus }> {
   const fetchedAt = new Date().toISOString();
   try {
-    const entities = normaliseVic(await fetchJson(VIC_URL));
-    return { entities, status: { status: 'ok', fetchedAt, count: entities.length } };
+    const doc = await fetchJson(VIC_URL);
+    const entities = normaliseVic(doc);
+    // VIC AFDRS ratings ride in the same payload (top-level
+    // properties.conditions) — no extra fetch; see normaliseVicFdr.
+    const fireDanger = normaliseVicFdr(doc);
+    return { entities, fireDanger, status: { status: 'ok', fetchedAt, count: entities.length } };
   } catch (e) {
-    return { entities: [], status: { status: 'failed', fetchedAt: null, count: 0, error: String(e) } };
+    return { entities: [], fireDanger: [], status: { status: 'failed', fetchedAt: null, count: 0, error: String(e) } };
   }
 }
 
@@ -172,13 +195,13 @@ async function fetchCfs(): Promise<{ entities: AuEntity[]; status: FeedStatus }>
 
 async function fetchQld(): Promise<{
   entities: AuEntity[];
-  fireDanger: { district: string; day: string; rating: string }[];
+  fireDanger: FireDangerRow[];
   status: FeedStatus;
 }> {
   const fetchedAt = new Date().toISOString();
   try {
     const entities: AuEntity[] = [];
-    let fireDanger: { district: string; day: string; rating: string }[] = [];
+    let fireDanger: FireDangerRow[] = [];
     const settled = await Promise.allSettled(
       QLD_COUNCILS.map((domain) =>
         fetchJson(`https://${domain}/dashboard/imsBulletin?t=1`).then((doc) => ({ domain, doc })),
@@ -297,17 +320,53 @@ async function fetchSes(): Promise<{ entities: AuEntity[]; status: FeedStatus }>
   }
 }
 
+async function fetchBom(): Promise<{ entities: AuEntity[]; status: FeedStatus }> {
+  const fetchedAt = new Date().toISOString();
+  try {
+    const xml = await fetchText(BOM_URL);
+    const feed = await cfsParser.parseString(xml);
+    const items: BomCapItem[] = (feed.items ?? []).map((item) => {
+      const it = item as Record<string, unknown>;
+      return {
+        title: typeof it.title === 'string' ? it.title : undefined,
+        description: typeof it.contentSnippet === 'string'
+          ? it.contentSnippet
+          : typeof it.content === 'string' ? it.content : undefined,
+        link: typeof it.link === 'string' ? it.link : undefined,
+        pubDate: typeof it.isoDate === 'string' ? it.isoDate : typeof it.pubDate === 'string' ? it.pubDate : undefined,
+        guid: typeof it.guid === 'string' ? it.guid : undefined,
+      };
+    });
+    const entities = normaliseBomCap(items);
+    return { entities, status: { status: 'ok', fetchedAt, count: entities.length } };
+  } catch (e) {
+    return { entities: [], status: { status: 'failed', fetchedAt: null, count: 0, error: String(e) } };
+  }
+}
+
+async function fetchNswFdr(): Promise<{ fireDanger: FireDangerRow[]; status: FeedStatus }> {
+  const fetchedAt = new Date().toISOString();
+  try {
+    const rows = parseNswFdrXml(await fetchText(NSW_FDR_URL));
+    if (rows.length === 0) throw new Error(`${NSW_FDR_URL} → no districts parsed`);
+    return { fireDanger: rows, status: { status: 'ok', fetchedAt, count: rows.length } };
+  } catch (e) {
+    return { fireDanger: [], status: { status: 'failed', fetchedAt: null, count: 0, error: String(e) } };
+  }
+}
+
 export async function GET() {
   const now = Date.now();
   if (cached && now < cached.expiresAt) {
     return NextResponse.json(cached.body, { headers: { 'Cache-Control': 'public, max-age=60' } });
   }
 
-  const [rfs, vic, cfs, qld, wa, tas, ses] = await Promise.all([
+  const [rfs, vic, cfs, qld, wa, tas, ses, bom, nswFdr] = await Promise.all([
     fetchRfs(), fetchVic(), fetchCfs(), fetchQld(), fetchWa(), fetchTas(), fetchSes(),
+    fetchBom(), fetchNswFdr(),
   ]);
 
-  const allFailed = [rfs, vic, cfs, qld, wa, tas, ses].every((r) => r.status.status === 'failed');
+  const allFailed = [rfs, vic, cfs, qld, wa, tas, ses, bom, nswFdr].every((r) => r.status.status === 'failed');
   if (allFailed && cached) {
     // Every feed down: serve the last good payload, flagged stale.
     const staleBody: AuIncidentsResponse = {
@@ -325,9 +384,9 @@ export async function GET() {
 
   const body: AuIncidentsResponse = {
     generatedAt: new Date().toISOString(),
-    entities: [...rfs.entities, ...vic.entities, ...cfs.entities, ...qld.entities, ...wa.entities, ...tas.entities, ...ses.entities],
-    feeds: { nsw_rfs: rfs.status, vic: vic.status, sa_cfs: cfs.status, qld: qld.status, wa: wa.status, tas: tas.status, ses: ses.status },
-    fireDanger: qld.fireDanger,
+    entities: [...rfs.entities, ...vic.entities, ...cfs.entities, ...qld.entities, ...wa.entities, ...tas.entities, ...ses.entities, ...bom.entities],
+    feeds: { nsw_rfs: rfs.status, vic: vic.status, sa_cfs: cfs.status, qld: qld.status, wa: wa.status, tas: tas.status, ses: ses.status, bom: bom.status, nsw_fdr: nswFdr.status },
+    fireDanger: [...qld.fireDanger, ...vic.fireDanger, ...nswFdr.fireDanger],
   };
   cached = { body, expiresAt: now + TTL_MS };
   return NextResponse.json(body, { headers: { 'Cache-Control': 'public, max-age=60' } });
