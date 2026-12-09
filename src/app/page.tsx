@@ -1660,6 +1660,9 @@ export default function Dashboard() {
           onMapCenter={setMapCenter}
           auLayerVisible={activeLayers.au_incidents}
           rainVisible={activeLayers.rain}
+          firesVisible={activeLayers.fires}
+          earthquakesVisible={activeLayers.earthquakes}
+          weatherVisible={activeLayers.weather}
           onEntityClick={handleEntityClick}
         />
       </ErrorBoundary>

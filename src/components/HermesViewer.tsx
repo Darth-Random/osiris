@@ -12,7 +12,19 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AWS_COLOR, AWS_LABEL, FDR_COLOR, type AuEntity, type AuIncidentsResponse, type AwsLevel } from '@/lib/au-incidents';
+import { AWS_COLOR, AWS_LABEL, FDR_COLOR, type AuEntity, type AuIncidentsResponse, type AwsLevel, type FeedStatus } from '@/lib/au-incidents';
+import {
+  EONET_CATEGORIES,
+  hazardColor,
+  hazardDetailLine,
+  hazardSeverityLine,
+  hazardSize,
+  normaliseEarthquakes,
+  normaliseEonet,
+  normaliseFires,
+  type EonetEvent,
+  type HazardEntity,
+} from '@/lib/hazard';
 
 // CesiumJS is loaded at runtime from /vendor/cesium/<version>/Cesium.js
 // (combined UMD build), so the viewer works with the library's own
@@ -40,7 +52,57 @@ export interface HermesViewerProps {
   auLayerVisible?: boolean;
   /** RainViewer radar imagery layer. Default false. */
   rainVisible?: boolean;
-  onEntityClick?: (entity: AuEntity) => void;
+  /** HAZARD Tier 2 layers (global, native severity). Defaults match the
+   *  OSIRIS initial layer state: earthquakes on, fires and weather off
+   *  (fires is the heavy layer at ~2,000 points). */
+  firesVisible?: boolean;
+  earthquakesVisible?: boolean;
+  weatherVisible?: boolean;
+  onEntityClick?: (entity: AuEntity | HazardEntity) => void;
+}
+
+/** Anything the viewer can select or hover: an AU Tier 1 incident or a
+ *  HAZARD Tier 2 entity. Hazard entities carry `kind`; AU entities carry
+ *  `type`. */
+export type PanelEntity = AuEntity | HazardEntity;
+
+export function isHazardEntity(entity: PanelEntity): entity is HazardEntity {
+  return 'kind' in entity;
+}
+
+/** Marker dot colour for either layer (AWS colours for AU, native
+ *  severity colours for HAZARD). */
+function dotColor(entity: PanelEntity): string {
+  return isHazardEntity(entity) ? hazardColor(entity) : AWS_COLOR[levelOf(entity)];
+}
+
+/** Second line for the detail panel / tooltip: AWS level + source for AU,
+ *  native severity line + source for HAZARD. */
+function subtitleLine(entity: PanelEntity): string {
+  const when = entity.lastUpdated ? new Date(entity.lastUpdated).toLocaleString('en-AU') : 'updated unknown';
+  if (isHazardEntity(entity)) {
+    return `${hazardSeverityLine(entity)} · ${entity.source} · ${when}`;
+  }
+  return `${AWS_LABEL[levelOf(entity)]} · ${entity.source} · ${when}`;
+}
+
+type HazardFeedKey = 'fires' | 'earthquakes' | 'weather';
+
+interface HazardData {
+  fires: HazardEntity[];
+  earthquakes: HazardEntity[];
+  weather: HazardEntity[];
+  feeds: Record<HazardFeedKey, FeedStatus>;
+  /** Which FIRMS source served the fires data (VIIRS vs MODIS). */
+  firesSource: string | null;
+}
+
+const HAZARD_POLL_MS = 5 * 60 * 1000;
+
+const EMPTY_FEED: FeedStatus = { status: 'failed', fetchedAt: null, count: 0 };
+
+function initialHazardFeeds(): Record<HazardFeedKey, FeedStatus> {
+  return { fires: EMPTY_FEED, earthquakes: EMPTY_FEED, weather: EMPTY_FEED };
 }
 
 type SceneMode = '3D' | '2D' | 'Columbus';
@@ -57,7 +119,7 @@ function levelOf(entity: AuEntity): AwsLevel {
     : 'other';
 }
 
-function titleOf(entity: AuEntity): string {
+function titleOf(entity: PanelEntity): string {
   return typeof entity.metadata.title === 'string' ? entity.metadata.title : entity.id;
 }
 
@@ -135,13 +197,18 @@ export default function HermesViewer({
   onMapCenter,
   auLayerVisible = true,
   rainVisible = false,
+  firesVisible = false,
+  earthquakesVisible = true,
+  weatherVisible = false,
   onEntityClick,
 }: HermesViewerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const viewerRef = useRef<any>(null);
   const dataSourceRef = useRef<any>(null);
+  const hazardDataSourceRef = useRef<Record<HazardFeedKey, any>>({ fires: null, earthquakes: null, weather: null });
   const rainLayerRef = useRef<any>(null);
   const entityByCesiumId = useRef<Map<string, AuEntity>>(new Map());
+  const hazardByCesiumId = useRef<Map<string, HazardEntity>>(new Map());
   const onReadyRef = useRef(onReady);
   const onMouseCoordsRef = useRef(onMouseCoords);
   const onViewStateChangeRef = useRef(onViewStateChange);
@@ -152,9 +219,10 @@ export default function HermesViewer({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [auData, setAuData] = useState<AuIncidentsResponse | null>(null);
   const [auError, setAuError] = useState<string | null>(null);
+  const [hazardData, setHazardData] = useState<HazardData | null>(null);
   const [sceneMode, setSceneMode] = useState<SceneMode>('3D');
-  const [selected, setSelected] = useState<AuEntity | null>(null);
-  const [hovered, setHovered] = useState<{ entity: AuEntity; x: number; y: number } | null>(null);
+  const [selected, setSelected] = useState<PanelEntity | null>(null);
+  const [hovered, setHovered] = useState<{ entity: PanelEntity; x: number; y: number } | null>(null);
   const hoveredIdRef = useRef<string | null>(null);
   // The AU panel is hidden by default — a compact toggle only. It opens
   // when the toggle is clicked, or when a marker is clicked (the detail
@@ -178,6 +246,100 @@ export default function HermesViewer({
       setAuError(e instanceof Error ? e.message : String(e));
     }
   }, []);
+
+  // ── HAZARD Tier 2 fetchers (Milestone 3) ─────────────────────────────
+  // One dead feed never clears the panel: a failed fetch marks that feed
+  // FAILED and keeps the last good entities, same resilience rule as the
+  // AU feeds. FeedRow derives STALE from the fetch age (> 30 min).
+  const setHazardFeed = useCallback(
+    (key: HazardFeedKey, entities: HazardEntity[], feed: FeedStatus, firesSource?: string | null) => {
+      setHazardData((prev) => {
+        const base: HazardData = prev ?? { fires: [], earthquakes: [], weather: [], feeds: initialHazardFeeds(), firesSource: null };
+        return {
+          ...base,
+          [key]: entities,
+          feeds: { ...base.feeds, [key]: feed },
+          firesSource: key === 'fires' ? (firesSource ?? base.firesSource) : base.firesSource,
+        };
+      });
+    },
+    [],
+  );
+
+  const markHazardFeedFailed = useCallback((key: HazardFeedKey, error: string) => {
+    setHazardData((prev) => {
+      const base: HazardData = prev ?? { fires: [], earthquakes: [], weather: [], feeds: initialHazardFeeds(), firesSource: null };
+      return {
+        ...base,
+        feeds: { ...base.feeds, [key]: { status: 'failed', fetchedAt: new Date().toISOString(), count: base[key].length, error } },
+      };
+    });
+  }, []);
+
+  /** FIRMS via the inherited /api/fires route. VIIRS returning zero rows
+   *  is normal (MODIS fallback); both sources empty is a failure. */
+  const fetchFires = useCallback(async () => {
+    try {
+      const res = await fetch('/api/fires', { cache: 'no-store' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const { entities, source } = normaliseFires(await res.json());
+      if (entities.length === 0) throw new Error('no fire data from FIRMS or EONET');
+      setHazardFeed('fires', entities, { status: 'ok', fetchedAt: new Date().toISOString(), count: entities.length }, source);
+    } catch (e) {
+      markHazardFeedFailed('fires', e instanceof Error ? e.message : String(e));
+    }
+  }, [setHazardFeed, markHazardFeedFailed]);
+
+  const fetchEarthquakes = useCallback(async () => {
+    try {
+      const res = await fetch('/api/earthquakes', { cache: 'no-store' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const entities = normaliseEarthquakes(await res.json());
+      setHazardFeed('earthquakes', entities, { status: 'ok', fetchedAt: new Date().toISOString(), count: entities.length });
+    } catch (e) {
+      markHazardFeedFailed('earthquakes', e instanceof Error ? e.message : String(e));
+    }
+  }, [setHazardFeed, markHazardFeedFailed]);
+
+  /** EONET per-category, direct from the viewer (CORS *, verified
+   *  9 Dec 2026). Volcanoes are NOT fetched here — they already surface
+   *  as [VOLCANO] entries in the fires layer. */
+  const fetchWeather = useCallback(async () => {
+    try {
+      const results = await Promise.allSettled(
+        EONET_CATEGORIES.map(async (cat) => {
+          const res = await fetch(`https://eonet.gsfc.nasa.gov/api/v3/events?status=open&category=${cat}&limit=100`);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return (await res.json()) as { events?: EonetEvent[] };
+        }),
+      );
+      const events: EonetEvent[] = [];
+      let anyOk = false;
+      for (const r of results) {
+        if (r.status === 'fulfilled') {
+          anyOk = true;
+          events.push(...(r.value.events ?? []));
+        }
+      }
+      if (!anyOk) throw new Error('EONET unreachable');
+      const entities = normaliseEonet(events);
+      setHazardFeed('weather', entities, { status: 'ok', fetchedAt: new Date().toISOString(), count: entities.length });
+    } catch (e) {
+      markHazardFeedFailed('weather', e instanceof Error ? e.message : String(e));
+    }
+  }, [setHazardFeed, markHazardFeedFailed]);
+
+  const fetchHazard = useCallback(() => {
+    void fetchFires();
+    void fetchEarthquakes();
+    void fetchWeather();
+  }, [fetchFires, fetchEarthquakes, fetchWeather]);
+
+  /** Look an entity up by its Cesium id across both layers. */
+  const lookupEntity = (cesiumId: string | undefined): PanelEntity | undefined => {
+    if (!cesiumId) return undefined;
+    return entityByCesiumId.current.get(cesiumId) ?? hazardByCesiumId.current.get(cesiumId);
+  };
 
   // ── Viewer lifecycle: load Cesium UMD, create the globe, wire events ──
   useEffect(() => {
@@ -249,6 +411,11 @@ export default function HermesViewer({
           terrainProvider: new C.EllipsoidTerrainProvider(),
         });
         viewerRef.current = viewer;
+        // Debug/verification handle for the headless render-test harness
+        // (~/workspace/hermes-render-test/): lets a check read the
+        // datasources (entity counts, label presence, show flags) without
+        // touching the app. Harmless in production.
+        (window as unknown as { __hermesViewer?: unknown }).__hermesViewer = viewer;
         // OSM base imagery — attached explicitly (see the note above).
         viewer.imageryLayers.addImageryProvider(
           new C.UrlTemplateImageryProvider({
@@ -266,14 +433,30 @@ export default function HermesViewer({
         viewer.dataSources.add(ds);
         dataSourceRef.current = ds;
 
+        // HAZARD Tier 2: one datasource per layer so each toggles
+        // independently (fires / earthquakes / weather). Apply the
+        // initial visibility here: the toggle effects below run before
+        // init completes, so a defaults-off layer would otherwise show.
+        const initialVisibility: Record<HazardFeedKey, boolean> = {
+          fires: firesVisible,
+          earthquakes: earthquakesVisible,
+          weather: weatherVisible,
+        };
+        for (const key of ['fires', 'earthquakes', 'weather'] as HazardFeedKey[]) {
+          const hds = new C.CustomDataSource(`hazard-${key}`);
+          hds.show = initialVisibility[key];
+          viewer.dataSources.add(hds);
+          hazardDataSourceRef.current[key] = hds;
+        }
+
         // Click an incident: select it, open the AU panel (the detail
         // panel lives inside it), and hand the entity up to the page.
         // Clicking empty space clears the selection only.
         viewer.screenSpaceEventHandler.setInputAction((click: { position: any }) => {
           const picked = viewer.scene.pick(click.position);
           const cesiumId = picked?.id?.id as string | undefined;
-          if (cesiumId && entityByCesiumId.current.has(cesiumId)) {
-            const entity = entityByCesiumId.current.get(cesiumId)!;
+          const entity = lookupEntity(cesiumId);
+          if (entity) {
             setSelected(entity);
             setPanelOpen(true);
             onEntityClickRef.current?.(entity);
@@ -290,11 +473,12 @@ export default function HermesViewer({
           // Hover: pick the entity under the cursor for the tooltip.
           const picked = viewer.scene.pick(pos);
           const pickedId = picked?.id?.id as string | undefined;
-          if (pickedId && entityByCesiumId.current.has(pickedId)) {
+          const pickedEntity = lookupEntity(pickedId);
+          if (pickedEntity) {
             if (hoveredIdRef.current !== pickedId) {
-              hoveredIdRef.current = pickedId;
+              hoveredIdRef.current = pickedId ?? null;
               setHovered({
-                entity: entityByCesiumId.current.get(pickedId)!,
+                entity: pickedEntity,
                 x: e.clientX - rect.left,
                 y: e.clientY - rect.top,
               });
@@ -345,7 +529,11 @@ export default function HermesViewer({
         });
 
         void fetchAu();
-        auTimer = setInterval(() => void fetchAu(), AU_POLL_MS);
+        void fetchHazard();
+        auTimer = setInterval(() => {
+          void fetchAu();
+          void fetchHazard();
+        }, AU_POLL_MS);
       } catch (e) {
         if (!cancelled) setLoadError(e instanceof Error ? e.message : String(e));
       }
@@ -360,6 +548,7 @@ export default function HermesViewer({
       } catch { /* already destroyed */ }
       viewerRef.current = null;
       dataSourceRef.current = null;
+      hazardDataSourceRef.current = { fires: null, earthquakes: null, weather: null };
       rainLayerRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -404,6 +593,55 @@ export default function HermesViewer({
     if (!ds) return;
     ds.show = auLayerVisible;
   }, [auLayerVisible]);
+
+  // ── HAZARD entities → Cesium entities, styled by native severity ──
+  // Markers only: a colour-coded point per native severity, no permanent
+  // label (viewer-wide rule, 5 Dec 2026). Detail comes from hover
+  // (tooltip) or click (detail panel) — same as the AU layer.
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    if (!viewer || !hazardData) return;
+    const C = window.Cesium as CesiumStatic;
+    hazardByCesiumId.current.clear();
+    for (const key of ['fires', 'earthquakes', 'weather'] as HazardFeedKey[]) {
+      const ds = hazardDataSourceRef.current[key];
+      if (!ds) continue;
+      ds.entities.removeAll();
+      for (const entity of hazardData[key]) {
+        const cesiumEntity = ds.entities.add({
+          id: entity.id,
+          name: String(entity.metadata.title ?? entity.id),
+          position: C.Cartesian3.fromDegrees(entity.lng, entity.lat),
+          point: {
+            pixelSize: hazardSize(entity),
+            color: C.Color.fromCssColorString(hazardColor(entity)),
+            outlineColor: C.Color.WHITE,
+            outlineWidth: 1,
+          },
+        });
+        hazardByCesiumId.current.set(cesiumEntity.id as string, entity);
+      }
+    }
+    // Fresh data rebuilds the entities — drop any hover pointing at the old set.
+    hoveredIdRef.current = null;
+    setHovered(null);
+  }, [hazardData]);
+
+  // ── HAZARD layer toggles ──
+  useEffect(() => {
+    const ds = hazardDataSourceRef.current.fires;
+    if (ds) ds.show = firesVisible;
+  }, [firesVisible]);
+
+  useEffect(() => {
+    const ds = hazardDataSourceRef.current.earthquakes;
+    if (ds) ds.show = earthquakesVisible;
+  }, [earthquakesVisible]);
+
+  useEffect(() => {
+    const ds = hazardDataSourceRef.current.weather;
+    if (ds) ds.show = weatherVisible;
+  }, [weatherVisible]);
 
   // ── RainViewer radar as an imagery layer (latest frame) ──
   useEffect(() => {
@@ -470,6 +708,14 @@ export default function HermesViewer({
     .sort((a, b) => (a.type === 'bom-cap' ? 1 : 0) - (b.type === 'bom-cap' ? 1 : 0));
   const feeds = auData?.feeds;
   const fireDanger = auData?.fireDanger ?? [];
+  const hazardPlotted = hazardData
+    ? hazardData.fires.length + hazardData.earthquakes.length + hazardData.weather.length
+    : 0;
+  const selectedDetail = selected
+    ? isHazardEntity(selected)
+      ? hazardDetailLine(selected)
+      : detailLine(selected)
+    : null;
 
   return (
     <div className="absolute inset-0">
@@ -586,6 +832,22 @@ export default function HermesViewer({
         {auError && !auData && (
           <div className="mt-1 text-[10.5px] leading-snug text-red-300">Could not load incidents: {auError}</div>
         )}
+        {hazardData && (
+          <div className="mt-2 border-t border-[var(--border-primary)] pt-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-mono text-[9px] tracking-[0.18em] text-[var(--text-secondary)]">HAZARD — GLOBAL (TIER 2)</span>
+              <span className="font-mono text-[10px] text-[var(--text-secondary)]">{hazardPlotted} on globe</span>
+            </div>
+            <div className="mt-1">
+              <FeedRow name="Active Fires — FIRMS" status={hazardData.feeds.fires.status} fetchedAt={hazardData.feeds.fires.fetchedAt} count={hazardData.feeds.fires.count} />
+              <FeedRow name="Earthquakes — USGS" status={hazardData.feeds.earthquakes.status} fetchedAt={hazardData.feeds.earthquakes.fetchedAt} count={hazardData.feeds.earthquakes.count} />
+              <FeedRow name="Severe Weather — EONET" status={hazardData.feeds.weather.status} fetchedAt={hazardData.feeds.weather.fetchedAt} count={hazardData.feeds.weather.count} />
+            </div>
+            <div className="mt-1 text-[9.5px] leading-snug text-[var(--text-secondary)]">
+              Global Tier 2 feeds with native severity — not AWS levels. Fires coloured by confidence ({hazardData.firesSource ?? 'FIRMS'}); earthquakes by magnitude; storms by category. Volcanoes show in the fires layer only.
+            </div>
+          </div>
+        )}
         {unplotted.length > 0 && (
           <div className="mt-2 border-t border-[var(--border-primary)] pt-1.5">
             <div className="font-mono text-[9px] tracking-[0.18em] text-[var(--text-secondary)]">WARNINGS WITHOUT A LOCATION (NO COORDINATES IN FEED)</div>
@@ -608,14 +870,14 @@ export default function HermesViewer({
         {selected && (
           <div className="mt-2 rounded border border-[var(--border-active)] bg-[rgba(255,255,255,0.04)] px-2 py-1.5 text-[10.5px] leading-snug">
             <div className="flex items-center gap-1.5 font-medium text-[var(--text-heading)]">
-              <span className="inline-block h-2 w-2 rounded-full" style={{ background: AWS_COLOR[levelOf(selected)] }} />
+              <span className="inline-block h-2 w-2 rounded-full" style={{ background: dotColor(selected) }} />
               {titleOf(selected)}
             </div>
             <div className="mt-0.5 text-[var(--text-secondary)]">
-              {AWS_LABEL[levelOf(selected)]} · {selected.source} · {selected.lastUpdated ? new Date(selected.lastUpdated).toLocaleString('en-AU') : 'updated unknown'}
+              {subtitleLine(selected)}
             </div>
-            {detailLine(selected) && (
-              <div className="mt-0.5 text-[var(--text-secondary)]">{detailLine(selected)}</div>
+            {selectedDetail && (
+              <div className="mt-0.5 text-[var(--text-secondary)]">{selectedDetail}</div>
             )}
             {typeof selected.metadata.url === 'string' && (
               <a href={selected.metadata.url as string} target="_blank" rel="noreferrer" className="text-[var(--gold-primary)] underline">
@@ -634,11 +896,11 @@ export default function HermesViewer({
           style={{ left: Math.min(hovered.x + 14, (typeof window !== 'undefined' ? window.innerWidth : 1920) - 314), top: hovered.y + 16 }}
         >
           <div className="flex items-center gap-1.5 text-[11.5px] font-medium leading-snug text-[var(--text-heading)]">
-            <span className="inline-block h-2 w-2 shrink-0 rounded-full" style={{ background: AWS_COLOR[levelOf(hovered.entity)] }} />
+            <span className="inline-block h-2 w-2 shrink-0 rounded-full" style={{ background: dotColor(hovered.entity) }} />
             {titleOf(hovered.entity)}
           </div>
           <div className="mt-0.5 text-[10.5px] leading-snug text-[var(--text-secondary)]">
-            {AWS_LABEL[levelOf(hovered.entity)]} · {hovered.entity.source} · {hovered.entity.lastUpdated ? new Date(hovered.entity.lastUpdated).toLocaleString('en-AU') : 'updated unknown'}
+            {subtitleLine(hovered.entity)}
           </div>
           <div className="mt-1 text-[8.5px] font-mono tracking-[0.18em] text-[var(--gold-primary)]">CLICK FOR DETAIL</div>
         </div>
