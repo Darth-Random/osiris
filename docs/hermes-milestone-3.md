@@ -175,6 +175,21 @@ Done 9 Dec 2026 on the VM (fresh clone of c03c149, branch
 
 ## Open items (after this milestone)
 
+- **M3.1 fix — FIRMS route, prepared 9 Dec evening, NOT yet pushed.**
+  Dan's Surface check at ~19:03 showed Active Fires FAILED · 0 while
+  quakes (40) and weather (37) were LIVE. Re-checked from the VM:
+  FIRMS is up (MODIS 4,337 rows), but the route fetched VIIRS, then
+  MODIS, then EONET volcanoes strictly in sequence, each with a 15 s
+  timeout. VIIRS has been header-only all day, so every poll burned
+  seconds on an empty file first, and the MODIS CSV alone takes 7–13 s
+  to download — sequential route time was 11.9–13.6 s on good runs,
+  so a slow poll can trip the MODIS timeout and surface as FAILED 0.
+  Fix (in `src/app/api/fires/route.ts`, working copy only): all three
+  fetches in parallel, 30 s timeout each. Verified on the VM:
+  `/api/fires` 200, total 1,478, source NASA-FIRMS (MODIS), in
+  8.0 / 3.5 / 1.5 s across three runs (was 13.5 / 11.9 / 13.6 s),
+  same payload. Push only on Dan's say-so; then he re-pulls,
+  rebuilds and re-checks the fires row on the Surface.
 - FIRMS VIIRS still header-only 9 Dec — a NASA-side gap; MODIS
   carries the layer. Consider NOAA-20/21 VIIRS products as additional
   sources in a later pass.

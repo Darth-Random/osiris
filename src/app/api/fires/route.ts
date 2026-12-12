@@ -1,4 +1,3 @@
-
 import { NextResponse } from 'next/server';
 
 export const dynamic = 'force-dynamic';
@@ -6,76 +5,104 @@ export const dynamic = 'force-dynamic';
 /**
  * OSIRIS — Active Fire & Wildfire Tracking
  * Multi-source: NASA FIRMS Open Data (primary for global fires), NASA EONET (volcanoes)
+ *
+ * M3.1 fix (9 Dec 2026, unpushed): the original route fetched VIIRS,
+ * then MODIS, then EONET volcanoes strictly in sequence, each with a
+ * 15 s timeout. VIIRS has been header-only all day, so every poll
+ * burned seconds on an empty file before MODIS even started, and the
+ * MODIS CSV alone takes 7–13 s to download — the sequential total was
+ * 12–14 s on a good run and MODIS could trip its 15 s timeout on a
+ * slow one, which surfaces on the panel as FAILED with 0 fires.
+ * All three fetches now run in parallel with a 30 s timeout each, so
+ * the route takes as long as the slowest single fetch, not the sum.
  */
+
+const FIRMS_TIMEOUT_MS = 30000;
+const VOLCANO_TIMEOUT_MS = 30000;
 
 export async function GET() {
   try {
-    let fires: any[] = [];
-    let source = '';
-
-    // Source 1: NASA FIRMS Open Data (Global 24h CSV) - no API key needed
+    // Source 1: NASA FIRMS Open Data (Global 24h CSV) - no API key needed.
+    // VIIRS first by preference, MODIS as fallback — fetched in parallel
+    // so a slow/empty VIIRS file costs nothing.
     const firmsSources = [
       'https://firms.modaps.eosdis.nasa.gov/data/active_fire/suomi-npp-viirs-c2/csv/SUOMI_VIIRS_C2_Global_24h.csv',
-      'https://firms.modaps.eosdis.nasa.gov/data/active_fire/modis-c6.1/csv/MODIS_C6_1_Global_24h.csv'
+      'https://firms.modaps.eosdis.nasa.gov/data/active_fire/modis-c6.1/csv/MODIS_C6_1_Global_24h.csv',
     ];
 
-    for (const url of firmsSources) {
-      try {
-        const res = await fetch(url, {
-          signal: AbortSignal.timeout(15000),
-          headers: { 'User-Agent': 'OSIRIS-Intelligence-Platform/3.5' },
-        });
-        if (res.ok) {
+    const firmsPromise = (async () => {
+      const results = await Promise.allSettled(
+        firmsSources.map(async (url) => {
+          const res = await fetch(url, {
+            signal: AbortSignal.timeout(FIRMS_TIMEOUT_MS),
+            headers: { 'User-Agent': 'OSIRIS-Intelligence-Platform/3.5' },
+          });
+          if (!res.ok) return null;
           const text = await res.text();
-          if (text && text.includes('latitude') && text.length > 200) {
-            const parsed = parseCSV(text);
-            if (parsed.length > 0) {
-              fires = parsed;
-              source = url.includes('SUOMI') ? 'NASA-FIRMS (VIIRS)' : 'NASA-FIRMS (MODIS)';
-              break;
-            }
-          }
-        }
-      } catch { continue; }
-    }
-
-    // Source 2: Pull volcanoes from EONET for richer data
-    try {
-      const volcRes = await fetch('https://eonet.gsfc.nasa.gov/api/v3/events?status=open&category=volcanoes&limit=50', {
-        signal: AbortSignal.timeout(10000),
-      });
-      if (volcRes.ok) {
-        const volcData = await volcRes.json();
-        const volcanoes = (volcData.events || []).map((e: any) => {
-          const geo = e.geometry?.[e.geometry.length - 1];
-          if (!geo?.coordinates) return null;
+          if (!text || !text.includes('latitude') || text.length <= 200) return null;
+          const parsed = parseCSV(text);
+          if (parsed.length === 0) return null;
           return {
-            lat: geo.coordinates[1],
-            lng: geo.coordinates[0],
-            brightness: 500,
-            confidence: 'high',
-            date: geo.date?.split('T')[0] || '',
-            time: '',
-            frp: 100,
-            title: `[VOLCANO] ${e.title}`,
-            type: 'volcano',
+            fires: parsed,
+            source: url.includes('SUOMI') ? 'NASA-FIRMS (VIIRS)' : 'NASA-FIRMS (MODIS)',
           };
-        }).filter(Boolean);
-        fires = [...fires, ...volcanoes];
-        if (!source) source = 'NASA-EONET';
+        }),
+      );
+      // Prefer VIIRS (first source) when it has rows, else MODIS.
+      for (const r of results) {
+        if (r.status === 'fulfilled' && r.value) return r.value;
       }
-    } catch (e) { console.warn('[OSIRIS] Suppressed EONET error:', e instanceof Error ? e.message : e); }
+      return null;
+    })();
 
-    return NextResponse.json({
-      fires,
-      total: fires.length,
-      source: source || 'Unknown',
-      timestamp: new Date().toISOString(),
-    }, {
-      headers: {
-        'Cache-Control': 'public, s-maxage=600, stale-while-revalidate=1200',
+    // Source 2: volcanoes from EONET, in parallel with FIRMS (was sequential).
+    const volcanoPromise = (async () => {
+      try {
+        const volcRes = await fetch('https://eonet.gsfc.nasa.gov/api/v3/events?status=open&category=volcanoes&limit=50', {
+          signal: AbortSignal.timeout(VOLCANO_TIMEOUT_MS),
+        });
+        if (!volcRes.ok) return [];
+        const volcData = await volcRes.json();
+        return (volcData.events || [])
+          .map((e: any) => {
+            const geo = e.geometry?.[e.geometry.length - 1];
+            if (!geo?.coordinates) return null;
+            return {
+              lat: geo.coordinates[1],
+              lng: geo.coordinates[0],
+              brightness: 500,
+              confidence: 'high',
+              date: geo.date?.split('T')[0] || '',
+              time: '',
+              frp: 100,
+              title: `[VOLCANO] ${e.title}`,
+              type: 'volcano',
+            };
+          })
+          .filter(Boolean);
+      } catch (e) {
+        console.warn('[OSIRIS] Suppressed EONET error:', e instanceof Error ? e.message : e);
+        return [];
+      }
+    })();
+
+    const [firms, volcanoes] = await Promise.all([firmsPromise, volcanoPromise]);
+    const fires: any[] = [...(firms?.fires ?? []), ...volcanoes];
+    const source = firms?.source ?? (volcanoes.length > 0 ? 'NASA-EONET' : 'Unknown');
+
+    return NextResponse.json(
+      {
+        fires,
+        total: fires.length,
+        source,
+        timestamp: new Date().toISOString(),
       },
-    });
+      {
+        headers: {
+          'Cache-Control': 'public, s-maxage=600, stale-while-revalidate=1200',
+        },
+      },
+    );
   } catch (error) {
     console.error('Fire fetch error:', error);
     return NextResponse.json({ fires: [], error: 'Failed to fetch fire data' }, { status: 500 });
@@ -127,4 +154,3 @@ function parseCSV(csv: string): any[] {
 
   return fires;
 }
-
