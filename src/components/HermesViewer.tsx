@@ -138,6 +138,8 @@ function detailLine(entity: AuEntity): string | null {
   if (size) parts.push(size);
   const agency = str(m.responsibleAgency);
   if (agency) parts.push(agency);
+  const council = str(m.councilArea);
+  if (council) parts.push(`${council} council`);
   return parts.length > 0 ? parts.join(' · ') : null;
 }
 
