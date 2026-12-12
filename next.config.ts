@@ -60,6 +60,14 @@ const nextConfig: NextConfig = {
           { key: 'Cache-Control', value: 'public, max-age=31536000, immutable' },
         ],
       },
+      // The staged Cesium assets: versioned in their path like the MapLibre
+      // worker, so the same URL never changes.
+      {
+        source: '/vendor/cesium/:version/:file*',
+        headers: [
+          { key: 'Cache-Control', value: 'public, max-age=31536000, immutable' },
+        ],
+      },
       // The camera detector's model: versioned in its path like the map worker, so the same URL never changes.
       {
         source: '/vendor/yolox/:version/:file*',

@@ -121,6 +121,7 @@ const LAYER_GROUPS: LayerGroupDef[] = [
     fullLabel: 'NATURAL HAZARDS',
     icon: CloudLightning,
     layers: [
+      { key: 'au_incidents', label: 'AU Incidents — Tier 1', dataKey: 'au_incidents' },
       { key: 'earthquakes', label: 'Earthquakes', dataKey: 'earthquakes' },
       { key: 'fires', label: 'Active Fires', dataKey: 'fires' },
       { key: 'weather', label: 'Severe Weather', dataKey: 'weather_events' },

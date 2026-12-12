@@ -26,7 +26,7 @@ import GlobalStatusBar from '@/components/GlobalStatusBar';
 import LiveAlerts from '@/components/LiveAlerts';
 import WorldRemote from '@/components/WorldRemote';
 import ArcGISPanel from '@/components/ArcGISPanel';
-const OsirisMap = dynamic(() => import('@/components/OsirisMap'), { ssr: false });
+const HermesViewer = dynamic(() => import('@/components/HermesViewer'), { ssr: false });
 const LayerPanel = dynamic(() => import('@/components/LayerPanel'));
 const SpaceCam = dynamic(() => import('@/components/SpaceCam'), { ssr: false });
 const CameraWall = dynamic(() => import('@/components/CameraWall'));
@@ -545,6 +545,7 @@ export default function Dashboard() {
     earthquakes: true,
     fires: false,
     weather: false,
+    au_incidents: true,
     radiation: false,
     infrastructure: false,
     global_incidents: true,
@@ -1650,54 +1651,19 @@ export default function Dashboard() {
 
       {/* ── MAP ── */}
       <ErrorBoundary name="Map">
-        <OsirisMap 
+        <HermesViewer
           key={osirisTheme}
-          data={data} 
-          activeLayers={activeLayers} 
-          projection={mapProjection === 'mercator' ? 'mercator' : 'globe'}
-          terrainEnabled={activeLayers.terrain_elevation && mapProjection === 'globe'}
-          terrainFocus={terrainFocus}
-          terrainRetry={terrainRetry}
-          onTerrainStatusChange={setTerrainStatus}
-          onLayerOff={key => setActiveLayers(prev => ({ ...prev, [key]: false }))}
-          mapStyle={mapStyle === 'satellite' ? 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}' : 'dark'} 
-          onEntityClick={handleEntityClick} 
-          pickedCameras={cameraWall}
-          onMouseCoords={handleMouseCoords} 
-          lidar={lidar.overlay}
-          onRightClick={handleRightClick} 
-          onViewStateChange={setMapView}
           onReady={() => setMapReady(true)}
           flyToLocation={flyToLocation}
-          alertPinIds={pinnedAlertIds}
-          sweepData={sweepData}
-          scanTargets={scanTargets}
-          demoMode={demoMode}
-          theme={osirisTheme}
-          arcgisLayers={arcgisLayers.filter(l => l.visible).map(l => ({ id: l.id, title: l.title, geojson: l.geojson, color: l.color, opacity: l.opacity }))}
+          onMouseCoords={handleMouseCoords}
+          onViewStateChange={setMapView}
           onMapCenter={setMapCenter}
-          onTransitStatus={setTransitStatus}
-          route={activeRoute}
-          userLocation={
-            navSession && navProgress
-              ? { lat: navProgress.snapped[1], lng: navProgress.snapped[0], accuracy: liveLocation?.accuracy, heading: liveLocation?.heading }
-              : liveLocation
-          }
-          followUser={followUser}
-          onFollowInterrupt={() => setFollowUser(false)}
-          navigating={Boolean(navSession)}
-          drawMode={drawMode}
-          onDrawProgress={setDrawProgress}
-          drawCommand={drawCommand}
-          onDrawCancel={() => { lidarCancelDraw(); armCutout(false); setDrawMode(null); setDrawProgress(null); }}
-          onDrawComplete={handleDrawComplete}
-          drawnPolygons={drawnPolygons}
-          aircraftAirports={aircraftAirports}
-          onOiGlobe={handleOiGlobe}
-          onOiSelect={handleOiSelect}
-          onOiHover={setOiHover}
-          onOiFollow={setOiFollowing}
-          oiHighlight={oiHighlight}
+          auLayerVisible={activeLayers.au_incidents}
+          rainVisible={activeLayers.rain}
+          firesVisible={activeLayers.fires}
+          earthquakesVisible={activeLayers.earthquakes}
+          weatherVisible={activeLayers.weather}
+          onEntityClick={handleEntityClick}
         />
       </ErrorBoundary>
 
