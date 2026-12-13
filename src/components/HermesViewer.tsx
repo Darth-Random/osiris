@@ -767,7 +767,7 @@ export default function HermesViewer({
           </span>
         </button>
       ) : (
-      <div className="absolute left-16 top-16 z-10 w-[min(88vw,320px)] rounded-lg border border-[var(--border-primary)] bg-[rgba(12,14,26,0.88)] px-3 py-2 backdrop-blur">
+      <div className="absolute left-16 top-16 z-10 max-h-[calc(100vh-5rem)] w-[min(88vw,320px)] overflow-y-auto rounded-lg border border-[var(--border-primary)] bg-[rgba(12,14,26,0.88)] px-3 py-2 backdrop-blur">
         <div className="flex items-center justify-between gap-2">
           <span className="font-mono text-[10px] font-bold tracking-[0.2em] text-[var(--gold-primary)]">AU INCIDENTS — TIER 1</span>
           <span className="flex items-center gap-2">
@@ -784,6 +784,25 @@ export default function HermesViewer({
             </button>
           </span>
         </div>
+        {selected && (
+          <div className="mt-2 rounded border border-[var(--border-active)] bg-[rgba(255,255,255,0.04)] px-2 py-1.5 text-[10.5px] leading-snug">
+            <div className="flex items-center gap-1.5 font-medium text-[var(--text-heading)]">
+              <span className="inline-block h-2 w-2 rounded-full" style={{ background: dotColor(selected) }} />
+              {titleOf(selected)}
+            </div>
+            <div className="mt-0.5 text-[var(--text-secondary)]">
+              {subtitleLine(selected)}
+            </div>
+            {selectedDetail && (
+              <div className="mt-0.5 text-[var(--text-secondary)]">{selectedDetail}</div>
+            )}
+            {typeof selected.metadata.url === 'string' && (
+              <a href={selected.metadata.url as string} target="_blank" rel="noreferrer" className="text-[var(--gold-primary)] underline">
+                Open source
+              </a>
+            )}
+          </div>
+        )}
         {feeds && (
           <div className="mt-1">
             <FeedRow name="NSW RFS" status={feeds.nsw_rfs.status} fetchedAt={feeds.nsw_rfs.fetchedAt} count={feeds.nsw_rfs.count} />
@@ -866,25 +885,6 @@ export default function HermesViewer({
             ))}
             {unplotted.length > 6 && (
               <div className="mt-1 text-[10px] text-[var(--text-secondary)]">+ {unplotted.length - 6} more</div>
-            )}
-          </div>
-        )}
-        {selected && (
-          <div className="mt-2 rounded border border-[var(--border-active)] bg-[rgba(255,255,255,0.04)] px-2 py-1.5 text-[10.5px] leading-snug">
-            <div className="flex items-center gap-1.5 font-medium text-[var(--text-heading)]">
-              <span className="inline-block h-2 w-2 rounded-full" style={{ background: dotColor(selected) }} />
-              {titleOf(selected)}
-            </div>
-            <div className="mt-0.5 text-[var(--text-secondary)]">
-              {subtitleLine(selected)}
-            </div>
-            {selectedDetail && (
-              <div className="mt-0.5 text-[var(--text-secondary)]">{selectedDetail}</div>
-            )}
-            {typeof selected.metadata.url === 'string' && (
-              <a href={selected.metadata.url as string} target="_blank" rel="noreferrer" className="text-[var(--gold-primary)] underline">
-                Open source
-              </a>
             )}
           </div>
         )}
