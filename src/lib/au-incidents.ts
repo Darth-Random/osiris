@@ -19,6 +19,9 @@
 //                title/description/pubDate/link to the full CAP XML;
 //                CAP <area> holds AMOC geocodes only, no polygon/circle,
 //                so BOM warnings are panel-listed, never plotted.
+//   QLDTraffic   https://api.qldtraffic.qld.gov.au/v2/events (GeoJSON,
+//                CC BY 4.0, TMR) — road closures + lanes blocked only;
+//                milestone 5, see normaliseQldTraffic below.
 //   NSW FDR      https://www.rfs.nsw.gov.au/feeds/fdrToban.xml
 //                (AFDRS ratings today+tomorrow + total fire bans, 21 districts)
 //   VIC FDR      VicEmergency osom-geojson.json top-level
@@ -63,7 +66,7 @@ export const AWS_COLOR: Record<AwsLevel, string> = {
 
 export interface AuEntity {
   id: string;
-  type: 'nsw-rfs' | 'vic-emergency' | 'sa-cfs' | 'qld-bulletin' | 'qfd-warning' | 'bom-warning' | 'wa-dfes' | 'tas-alert' | 'nsw-ses' | 'bom-cap';
+  type: 'nsw-rfs' | 'vic-emergency' | 'sa-cfs' | 'qld-bulletin' | 'qfd-warning' | 'bom-warning' | 'wa-dfes' | 'tas-alert' | 'nsw-ses' | 'bom-cap' | 'qld-traffic';
   lat: number | null;
   lng: number | null;
   altitude?: number;
@@ -108,7 +111,7 @@ export interface FeedStatus {
 export interface AuIncidentsResponse {
   generatedAt: string;
   entities: AuEntity[];
-  feeds: Record<'nsw_rfs' | 'vic' | 'sa_cfs' | 'qld' | 'wa' | 'tas' | 'ses' | 'bom' | 'nsw_fdr', FeedStatus>;
+  feeds: Record<'nsw_rfs' | 'vic' | 'sa_cfs' | 'qld' | 'wa' | 'tas' | 'ses' | 'bom' | 'nsw_fdr' | 'qld_traffic', FeedStatus>;
   /** AFDRS fire danger ratings (state/district/day/rating), not incidents. */
   fireDanger: FireDangerRow[];
 }
@@ -786,6 +789,84 @@ export function normaliseSes(doc: unknown): AuEntity[] {
         url: `https://hazardwatch.gov.au/a/${identifier}`,
       },
       lastUpdated: iso(a.sent),
+    });
+  }
+  return out;
+}
+
+
+// ── QLDTraffic road closures (milestone 5, corridor depth) ─────────────
+// GET api.qldtraffic.qld.gov.au/v2/events — GeoJSON FeatureCollection,
+// CC BY 4.0 (Queensland Department of Transport and Main Roads).
+// Verified live 14 Dec 2026: 561 features, 2.82 MB, geometry on every
+// feature (MultiLineString / MultiPoint / GeometryCollection).
+// properties: id, event_type (Roadworks/Hazard/Flooding/Crash/...),
+// event_subtype, impact {impact_type, impact_subtype, direction},
+// duration {start, end}, event_priority, description, advice,
+// road_summary {road_name, locality, local_government_area, district},
+// last_updated, status.
+//
+// FILTER: closures + lanes blocked only (impact_type "Closures" /
+// "Lanes blocked" — 82 + 13 of 561 live). "Lanes affected" (334) is
+// roadworks noise and is dropped. Stale long-term records persist for
+// years (oldest start 2017): records whose duration has ended, or whose
+// last_updated is more than 90 days old (8 of the 95 kept, live), are
+// dropped as stale. A record with no last_updated is kept only if its
+// duration has not ended — absence of evidence is not staleness.
+//
+// Traffic is NOT an Australian Warning System level: awsLevel is
+// 'other', explicitly, never mapped. The marker colour and subtitle
+// come from impact_type in the viewer, not AWS_COLOR.
+export const QLD_TRAFFIC_ATTRIBUTION =
+  'QLDTraffic © State of Queensland (Department of Transport and Main Roads), CC BY 4.0';
+
+const QLD_TRAFFIC_STALE_MS = 90 * 24 * 60 * 60 * 1000;
+
+export function normaliseQldTraffic(doc: unknown, nowMs = Date.now()): AuEntity[] {
+  const features = (doc as { features?: unknown[] } | null)?.features ?? [];
+  const out: AuEntity[] = [];
+  for (const f of features) {
+    const feat = f as { properties?: Record<string, unknown>; geometry?: unknown };
+    const p = feat.properties ?? {};
+    const impact = (p.impact ?? {}) as Record<string, unknown>;
+    const impactType = typeof impact.impact_type === 'string' ? impact.impact_type : null;
+    if (impactType !== 'Closures' && impactType !== 'Lanes blocked') continue;
+    const duration = (p.duration ?? {}) as Record<string, unknown>;
+    const endMs = typeof duration.end === 'string' ? new Date(duration.end).getTime() : NaN;
+    if (!Number.isNaN(endMs) && endMs < nowMs) continue;
+    const updatedMs = typeof p.last_updated === 'string' ? new Date(p.last_updated).getTime() : NaN;
+    if (!Number.isNaN(updatedMs) && nowMs - updatedMs > QLD_TRAFFIC_STALE_MS) continue;
+    const road = (p.road_summary ?? {}) as Record<string, unknown>;
+    const roadName = typeof road.road_name === 'string' ? road.road_name : 'Road';
+    const locality = typeof road.locality === 'string' ? road.locality : null;
+    const eventType = typeof p.event_type === 'string' ? p.event_type : null;
+    const impactSubtype = typeof impact.impact_subtype === 'string' ? impact.impact_subtype : null;
+    const pt = firstPoint(feat.geometry);
+    out.push({
+      id: `qld-traffic:${String(p.id ?? `${roadName}|${locality ?? ''}`)}`,
+      type: 'qld-traffic',
+      lat: pt?.lat ?? null,
+      lng: pt?.lng ?? null,
+      source: 'QLDTraffic (TMR)',
+      metadata: {
+        title: locality ? `${roadName}, ${locality}` : roadName,
+        eventType,
+        eventSubtype: typeof p.event_subtype === 'string' ? p.event_subtype : null,
+        impactType,
+        impactSubtype,
+        direction: typeof impact.direction === 'string' ? impact.direction : null,
+        advice: typeof p.advice === 'string' ? p.advice : null,
+        description: typeof p.description === 'string' ? p.description.trim() : null,
+        locality,
+        councilArea: typeof road.local_government_area === 'string' ? road.local_government_area : null,
+        district: typeof road.district === 'string' ? road.district : null,
+        priority: typeof p.event_priority === 'string' ? p.event_priority : null,
+        // Traffic impact is not an AWS warning level — never map one.
+        awsLevel: 'other' as AwsLevel,
+        attribution: QLD_TRAFFIC_ATTRIBUTION,
+        url: 'https://qldtraffic.qld.gov.au/',
+      },
+      lastUpdated: iso(p.last_updated),
     });
   }
   return out;

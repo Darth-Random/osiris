@@ -40,6 +40,7 @@ import {
   normaliseTas,
   normaliseSes,
   normaliseBomCap,
+  normaliseQldTraffic,
   parseNswFdrXml,
   normaliseVicFdr,
   type AuEntity,
@@ -70,6 +71,11 @@ const SES_URL = 'https://hazardwatch.gov.au/app-api/alerts';
 const BOM_URL = 'https://severeweather.wmo.int/v2/cap-alerts/au-bom-en/rss.xml';
 // NSW AFDRS ratings + total fire bans (RFS). Public XML, no key.
 const NSW_FDR_URL = 'https://www.rfs.nsw.gov.au/feeds/fdrToban.xml';
+// QLDTraffic closures (milestone 5). CC BY 4.0, TMR-hosted. Key required;
+// TMR publishes an official public key in the API spec v1.10 for
+// developers who do not wish to register (globally limited 100 req/min).
+// QLD_TRAFFIC_API_KEY overrides it with a registered key when set.
+const QLD_TRAFFIC_PUBLIC_KEY = '3e83add325cbb69ac4d8e5bf433d770b';
 
 // QIT Plus council disaster dashboards. Toowoomba (TR) carries the extra
 // BOM / fireDetailed / fireDangerRating endpoints; the other councils are
@@ -355,18 +361,50 @@ async function fetchNswFdr(): Promise<{ fireDanger: FireDangerRow[]; status: Fee
   }
 }
 
+// QLDTraffic is a 2.8 MB payload: poll at 10 min like TasALERT, keep the
+// last good payload as stale on a failed refresh. The key rides in the
+// query string, so errors are reported without the URL — never leak a
+// registered key into the response or logs.
+const QLD_TRAFFIC_TTL_MS = 10 * 60 * 1000;
+let qldTrafficCache: { entities: AuEntity[]; fetchedAt: string; expiresAt: number } | null = null;
+
+async function fetchQldTraffic(): Promise<{ entities: AuEntity[]; status: FeedStatus }> {
+  const now = Date.now();
+  if (qldTrafficCache && now < qldTrafficCache.expiresAt) {
+    return { entities: qldTrafficCache.entities, status: { status: 'ok', fetchedAt: qldTrafficCache.fetchedAt, count: qldTrafficCache.entities.length } };
+  }
+  const fetchedAt = new Date().toISOString();
+  try {
+    const key = process.env.QLD_TRAFFIC_API_KEY?.trim() || QLD_TRAFFIC_PUBLIC_KEY;
+    const res = await fetch(`https://api.qldtraffic.qld.gov.au/v2/events?apikey=${encodeURIComponent(key)}`, {
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      cache: 'no-store',
+      headers: { 'User-Agent': UA, Accept: 'application/json' },
+    });
+    if (!res.ok) throw new Error(`QLDTraffic events → HTTP ${res.status}`);
+    const entities = normaliseQldTraffic(await res.json());
+    qldTrafficCache = { entities, fetchedAt, expiresAt: now + QLD_TRAFFIC_TTL_MS };
+    return { entities, status: { status: 'ok', fetchedAt, count: entities.length } };
+  } catch (e) {
+    if (qldTrafficCache) {
+      return { entities: qldTrafficCache.entities, status: { status: 'stale', fetchedAt: qldTrafficCache.fetchedAt, count: qldTrafficCache.entities.length, error: String(e) } };
+    }
+    return { entities: [], status: { status: 'failed', fetchedAt: null, count: 0, error: String(e) } };
+  }
+}
+
 export async function GET() {
   const now = Date.now();
   if (cached && now < cached.expiresAt) {
     return NextResponse.json(cached.body, { headers: { 'Cache-Control': 'public, max-age=60' } });
   }
 
-  const [rfs, vic, cfs, qld, wa, tas, ses, bom, nswFdr] = await Promise.all([
+  const [rfs, vic, cfs, qld, wa, tas, ses, bom, nswFdr, qldTraffic] = await Promise.all([
     fetchRfs(), fetchVic(), fetchCfs(), fetchQld(), fetchWa(), fetchTas(), fetchSes(),
-    fetchBom(), fetchNswFdr(),
+    fetchBom(), fetchNswFdr(), fetchQldTraffic(),
   ]);
 
-  const allFailed = [rfs, vic, cfs, qld, wa, tas, ses, bom, nswFdr].every((r) => r.status.status === 'failed');
+  const allFailed = [rfs, vic, cfs, qld, wa, tas, ses, bom, nswFdr, qldTraffic].every((r) => r.status.status === 'failed');
   if (allFailed && cached) {
     // Every feed down: serve the last good payload, flagged stale.
     const staleBody: AuIncidentsResponse = {
@@ -384,8 +422,8 @@ export async function GET() {
 
   const body: AuIncidentsResponse = {
     generatedAt: new Date().toISOString(),
-    entities: [...rfs.entities, ...vic.entities, ...cfs.entities, ...qld.entities, ...wa.entities, ...tas.entities, ...ses.entities, ...bom.entities],
-    feeds: { nsw_rfs: rfs.status, vic: vic.status, sa_cfs: cfs.status, qld: qld.status, wa: wa.status, tas: tas.status, ses: ses.status, bom: bom.status, nsw_fdr: nswFdr.status },
+    entities: [...rfs.entities, ...vic.entities, ...cfs.entities, ...qld.entities, ...wa.entities, ...tas.entities, ...ses.entities, ...bom.entities, ...qldTraffic.entities],
+    feeds: { nsw_rfs: rfs.status, vic: vic.status, sa_cfs: cfs.status, qld: qld.status, wa: wa.status, tas: tas.status, ses: ses.status, bom: bom.status, nsw_fdr: nswFdr.status, qld_traffic: qldTraffic.status },
     fireDanger: [...qld.fireDanger, ...vic.fireDanger, ...nswFdr.fireDanger],
   };
   cached = { body, expiresAt: now + TTL_MS };

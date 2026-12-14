@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { normaliseRfs, normaliseCfs, parseNswFdrXml } from './au-incidents';
+import { normaliseRfs, normaliseCfs, parseNswFdrXml, normaliseQldTraffic, QLD_TRAFFIC_ATTRIBUTION } from './au-incidents';
 
 // Fixtures shaped from live payloads fetched 13 Dec 2026 (HERMES M4
 // verification): RFS majorIncidents.json (35 features), SA CFS CAP-AU
@@ -115,5 +115,73 @@ describe('parseNswFdrXml', () => {
 
   it('empty input yields no rows', () => {
     expect(parseNswFdrXml('')).toEqual([]);
+  });
+});
+
+
+// Fixtures shaped from the live QLDTraffic payload fetched 14 Dec 2026
+// (561 features; Closures 82, Lanes blocked 13, Lanes affected 334).
+describe('normaliseQldTraffic closures filter', () => {
+  const NOW = new Date('2026-12-14T05:00:00Z').getTime();
+  const feat = (over: Record<string, unknown>) => ({
+    properties: {
+      id: 248797,
+      event_type: 'Hazard',
+      event_subtype: 'Road damage',
+      impact: { direction: 'All directions', impact_type: 'Closures', impact_subtype: 'Road closed to all traffic' },
+      duration: { start: '2017-09-06T09:39:00+10:00', end: null },
+      event_priority: 'Low',
+      description: 'Vehicle access is closed to all vehicles ',
+      advice: 'Use alternative route',
+      road_summary: {
+        road_name: 'Duck Creek Road',
+        locality: 'Cainbable / Kerry',
+        local_government_area: 'Scenic Rim Regional',
+        district: 'South Coast',
+      },
+      last_updated: '2026-12-13T02:09:51.186938+10:00',
+      status: 'Published',
+      ...over,
+    },
+    geometry: { type: 'MultiLineString', coordinates: [[[153.1, -28.1], [153.2, -28.2]]] },
+  });
+
+  it('keeps closures, plots first point, never maps an AWS level', () => {
+    const [e] = normaliseQldTraffic({ features: [feat({})] }, NOW);
+    expect(e.type).toBe('qld-traffic');
+    expect(e.metadata.title).toBe('Duck Creek Road, Cainbable / Kerry');
+    expect(e.metadata.impactType).toBe('Closures');
+    expect(e.metadata.impactSubtype).toBe('Road closed to all traffic');
+    expect(e.metadata.awsLevel).toBe('other');
+    expect(e.metadata.attribution).toBe(QLD_TRAFFIC_ATTRIBUTION);
+    expect(e.lat).toBeCloseTo(-28.1, 3);
+    expect(e.lng).toBeCloseTo(153.1, 3);
+  });
+
+  it('keeps lanes blocked; drops lanes affected / no blockage / N/A', () => {
+    const doc = {
+      features: [
+        feat({ id: 1, impact: { impact_type: 'Lanes blocked', impact_subtype: 'Lane blocked' } }),
+        feat({ id: 2, impact: { impact_type: 'Lanes affected' } }),
+        feat({ id: 3, impact: { impact_type: 'No blockage' } }),
+        feat({ id: 4, impact: { impact_type: 'N/A' } }),
+        feat({ id: 5, impact: null }),
+      ],
+    };
+    const out = normaliseQldTraffic(doc, NOW);
+    expect(out).toHaveLength(1);
+    expect(out[0].id).toBe('qld-traffic:1');
+  });
+
+  it('drops ended and stale (>90d un-updated) records', () => {
+    const doc = {
+      features: [
+        feat({ id: 1, duration: { start: '2026-12-01T00:00:00+10:00', end: '2026-12-10T00:00:00+10:00' } }),
+        feat({ id: 2, last_updated: '2026-08-01T00:00:00+10:00' }),
+        feat({ id: 3, last_updated: null, duration: { start: '2026-12-01T00:00:00+10:00', end: null } }),
+      ],
+    };
+    const out = normaliseQldTraffic(doc, NOW);
+    expect(out.map((e) => e.id)).toEqual(['qld-traffic:3']);
   });
 });

@@ -12,7 +12,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AWS_COLOR, AWS_LABEL, FDR_COLOR, type AuEntity, type AuIncidentsResponse, type AwsLevel, type FeedStatus } from '@/lib/au-incidents';
+import { AWS_COLOR, AWS_LABEL, FDR_COLOR, QLD_TRAFFIC_ATTRIBUTION, type AuEntity, type AuIncidentsResponse, type AwsLevel, type FeedStatus } from '@/lib/au-incidents';
 import {
   EONET_CATEGORIES,
   hazardColor,
@@ -72,8 +72,15 @@ export function isHazardEntity(entity: PanelEntity): entity is HazardEntity {
 
 /** Marker dot colour for either layer (AWS colours for AU, native
  *  severity colours for HAZARD). */
+/** QLDTraffic marker colours by impact — traffic is not an AWS level,
+ *  so closures/lanes-blocked get their own colours, never AWS_COLOR. */
+function trafficColor(entity: AuEntity): string {
+  return entity.metadata.impactType === 'Closures' ? '#FF6D00' : '#FFC107';
+}
+
 function dotColor(entity: PanelEntity): string {
-  return isHazardEntity(entity) ? hazardColor(entity) : AWS_COLOR[levelOf(entity)];
+  if (isHazardEntity(entity)) return hazardColor(entity);
+  return entity.type === 'qld-traffic' ? trafficColor(entity) : AWS_COLOR[levelOf(entity)];
 }
 
 /** Second line for the detail panel / tooltip: AWS level + source for AU,
@@ -82,6 +89,12 @@ function subtitleLine(entity: PanelEntity): string {
   const when = entity.lastUpdated ? new Date(entity.lastUpdated).toLocaleString('en-AU') : 'updated unknown';
   if (isHazardEntity(entity)) {
     return `${hazardSeverityLine(entity)} · ${entity.source} · ${when}`;
+  }
+  if (entity.type === 'qld-traffic') {
+    const impact = typeof entity.metadata.impactSubtype === 'string'
+      ? entity.metadata.impactSubtype
+      : typeof entity.metadata.impactType === 'string' ? entity.metadata.impactType : 'Traffic impact';
+    return `${impact} · ${entity.source} · ${when}`;
   }
   return `${AWS_LABEL[levelOf(entity)]} · ${entity.source} · ${when}`;
 }
@@ -138,6 +151,10 @@ function detailLine(entity: AuEntity): string | null {
   if (size) parts.push(size);
   const agency = str(m.responsibleAgency);
   if (agency) parts.push(agency);
+  const eventType = str(m.eventType);
+  if (eventType) parts.push(eventType);
+  const advice = str(m.advice);
+  if (advice) parts.push(advice);
   const council = str(m.councilArea);
   if (council) parts.push(`${council} council`);
   return parts.length > 0 ? parts.join(' · ') : null;
@@ -580,7 +597,7 @@ export default function HermesViewer({
         position: C.Cartesian3.fromDegrees(entity.lng, entity.lat),
         point: {
           pixelSize: 12,
-          color: C.Color.fromCssColorString(AWS_COLOR[level]),
+          color: C.Color.fromCssColorString(entity.type === 'qld-traffic' ? trafficColor(entity) : AWS_COLOR[level]),
           outlineColor: C.Color.WHITE,
           outlineWidth: 1.5,
         },
@@ -814,6 +831,8 @@ export default function HermesViewer({
             <FeedRow name="NSW SES" status={feeds.ses.status} fetchedAt={feeds.ses.fetchedAt} count={feeds.ses.count} />
             <FeedRow name="BOM warnings" status={feeds.bom.status} fetchedAt={feeds.bom.fetchedAt} count={feeds.bom.count} />
             <FeedRow name="NSW fire danger" status={feeds.nsw_fdr.status} fetchedAt={feeds.nsw_fdr.fetchedAt} count={feeds.nsw_fdr.count} />
+            <FeedRow name="QLDTraffic closures" status={feeds.qld_traffic.status} fetchedAt={feeds.qld_traffic.fetchedAt} count={feeds.qld_traffic.count} />
+            <div className="text-[9px] leading-4 text-[var(--text-secondary)]">{QLD_TRAFFIC_ATTRIBUTION}</div>
           </div>
         )}
         {fireDanger.length > 0 && (
@@ -879,7 +898,7 @@ export default function HermesViewer({
                 onClick={() => setSelected(e)}
                 className="mt-1 flex w-full items-start gap-1.5 text-left text-[10.5px] leading-snug text-[var(--text-primary)] hover:text-[var(--gold-light)]"
               >
-                <span className="mt-1 inline-block h-2 w-2 shrink-0 rounded-full" style={{ background: AWS_COLOR[levelOf(e)] }} />
+                <span className="mt-1 inline-block h-2 w-2 shrink-0 rounded-full" style={{ background: dotColor(e) }} />
                 <span>{titleOf(e)}</span>
               </button>
             ))}
